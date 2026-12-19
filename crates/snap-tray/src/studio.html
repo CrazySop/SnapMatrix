@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>SnapMatrix / Rule Studio</title>
+<style>
+:root{--ink:#191a18;--muted:#60635f;--line:#d8d9d4;--paper:#f7f7f4;--accent:#e13b20;--mono:Consolas,"Courier New",monospace}
+*{box-sizing:border-box}
+body{margin:0 auto;padding:0 5vw 32px;max-width:1360px;background:var(--paper);color:var(--ink);font:14px/1.55 Arial,"Microsoft YaHei",sans-serif}
+header,footer,.bar,.brand,button{display:flex;align-items:center;gap:12px}
+header,footer,.bar{justify-content:space-between}
+header{height:90px;border-bottom:2px solid var(--ink)}
+.brand{font-size:20px;letter-spacing:-.8px}
+.brand span{color:var(--muted);padding-left:12px;border-left:1px solid var(--line);font-weight:400;letter-spacing:-.4px}
+.logo{width:27px;height:27px;background:linear-gradient(90deg,transparent 44%,var(--paper) 44% 56%,transparent 56%),linear-gradient(transparent 44%,var(--paper) 44% 56%,transparent 56%),var(--accent)}
+button{font:inherit;cursor:pointer;border:0;background:none;color:inherit;text-align:left}
+button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+#export{background:var(--ink);color:white;padding:10px 17px;font-size:13px;font-weight:bold}
+#export:hover{background:var(--accent)}
+main{display:grid;grid-template-columns:minmax(290px,31%) minmax(0,1fr);gap:5%;margin:42px 0}
+small,code,kbd,.number,.tag{font:13px/1.45 var(--mono)}
+small,.number,dt,.tag{color:var(--muted)}
+.tag{font-weight:bold;font-size:12px;letter-spacing:1px}
+h1,h2,p,dl,dd{margin:0}
+h2{font-size:19px}
+nav{margin:18px 0 36px;border-top:1px solid var(--ink)}
+nav button{width:100%;min-height:75px;padding:14px 12px;border-bottom:1px solid var(--line);font-weight:bold;gap:14px}
+nav button:hover{background:#e9eae5}
+nav button[aria-pressed=true]{background:var(--ink);color:white}
+nav button[aria-pressed=true] .number{color:#ff7255}
+nav button span:nth-child(2){overflow-wrap:anywhere}
+kbd{padding:3px 7px;border:1px solid #aaa9;border-radius:3px;white-space:nowrap}
+nav kbd{margin-left:auto;font-size:12px}
+.session{border-top:1px solid var(--ink);padding:18px 0}
+.session code{display:block;margin-top:12px;width:280px;max-width:100%;height:32px;padding:0 6px;border-radius:16px;background:var(--ink);color:white;font:10px/32px var(--mono);text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#id{color:#b02b18;text-transform:uppercase;overflow-wrap:anywhere}
+h1{font-size:clamp(28px,3.4vw,46px);letter-spacing:-1px;line-height:1.25;margin:10px 0 22px;overflow-wrap:anywhere}
+#current{font-size:12px;border-bottom:1px solid;padding:2px 0;flex-shrink:0}
+#current:disabled{cursor:default;color:var(--muted);border:0}
+#visual{position:relative;display:grid;place-items:center;min-height:260px;background:radial-gradient(#c5c7c1 .8px,transparent 1px) 0 0/14px 14px,#e9ebe6;overflow:hidden}
+#visual .tag{position:absolute;top:12px;left:14px;font-size:11px}
+#matrix{display:grid;gap:5px;width:min(46%,280px);height:162px}
+.slot{display:grid;place-items:center;font:14px var(--mono);border:1px solid #999c96;background:var(--paper)}
+.slot.next{background:var(--accent);color:white;border-color:var(--accent)}
+#matrix.frame{position:relative;border:1px dashed var(--accent);background:#f8f8f4b3;color:var(--ink);place-items:center;font:bold 15px var(--mono);letter-spacing:2px}
+.frame:before,.frame:after{content:"";position:absolute;width:12px;height:12px;border:3px solid var(--accent)}
+.frame:before{left:-2px;top:-2px;border-right:0;border-bottom:0}
+.frame:after{right:-2px;bottom:-2px;border-left:0;border-top:0}
+dl{margin-top:18px}
+dl div{display:grid;grid-template-columns:26% 1fr;gap:10px;padding:12px 0;border-bottom:1px solid var(--line)}
+dt{font-size:13px}
+dd{overflow-wrap:anywhere;font:14px/1.55 var(--mono)}
+footer{padding-top:16px;border-top:1px solid var(--ink);font-size:12px;color:var(--muted);flex-wrap:wrap}
+@media(max-width:800px){main{display:block;margin:24px 0}nav{margin:12px 0}nav button{min-height:48px;padding:9px 12px}.session{padding:12px 0 22px;border:0}.brand span{display:none}header{height:70px}#visual{min-height:220px}#matrix{width:62%;height:140px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><i class="logo"></i><strong>SnapMatrix</strong><span>Rule Studio</span></div>
+  <button id="export">导出配置
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4"/></svg>
+  </button>
+</header>
+<main>
+  <aside>
+    <div class="bar"><h2>截图工作流</h2><small id="total"></small></div>
+    <nav aria-label="截图工作流"></nav>
+    <section class="session">
+      <div class="bar"><strong>会话游标</strong><small id="seq"></small></div>
+      <code id="badge"></code>
+    </section>
+  </aside>
+  <section aria-live="polite">
+    <div class="bar"><span class="tag" id="id"></span><button id="current"></button></div>
+    <h1></h1>
+    <div id="visual"><span class="tag">LAYOUT / 布局示意</span><div id="matrix" aria-hidden="true"></div></div>
+    <dl></dl>
+  </section>
+</main>
+<footer><span class="tag" id="schema"></span><span>离线预览 · 更改只写入导出的 JSON 文件</span></footer>
+<script type="application/json" id="data">/*STUDIO_DATA*/</script>
+<script>
+"use strict";
+const $ = selector => document.querySelector(selector);
+const {config,badge,nextSeq,previews,wordSlot,excelSlot} = JSON.parse($("#data").textContent);
+const pad = num => String(num).padStart(2,"0");
+const names = new Map([["clipboard","区域剪贴板"],["window","窗口归档"],["word","Word 报告"],["excel","Excel 台账"],["repeat","重复截取"]]);
+const label = p => names.get(p.profile_id) || p.profile_id;
+const modes={RegionInteractive:"框选区域",ActiveWindowShadowless:"活动窗口（去阴影）",RepeatLastRegion:"静默重复上次区域",WindowOrControlPicker:"选取窗口或控件"};
+function add(parent,tag,text,cls="") {
+  const node=document.createElement(tag);
+  node.className=cls;
+  node.textContent=text;
+  parent.append(node);
+  return node;
+}
+function detail(key,value) {
+  const row=add($("dl"),"div","");
+  add(row,"dt",key);
+  add(row,"dd",value);
+}
+function draw(p,preview) {
+  const box=$("#matrix"), w=p.word_sink, e=p.excel_sink;
+  box.replaceChildren();
+  box.className="";
+  box.style.gridTemplateColumns="";
+  if (!w && !e) {
+    box.className="frame";
+    box.textContent=p.copy_to_clipboard ? "CLIPBOARD" : "PNG";
+    return;
+  }
+  const grid=e?.step_policy;
+  const count=w ? w.grid_rows_per_page*w.grid_cols_per_page : e.max_images_per_sheet;
+  const cols=w ? w.grid_cols_per_page : grid.Grid?.grid_cols ?? (grid.Right ? count : 1);
+  if (count>24 || cols>8 || count/cols>6) {
+    box.className="frame";
+    box.textContent=count+" SLOTS";
+    return;
+  }
+  box.style.gridTemplateColumns="repeat("+cols+",1fr)";
+  for (let i=1;i<=count;i++) {
+    const cell=w ? null : preview.cells[i-1];
+    const next=i===(w ? wordSlot : excelSlot);
+    const slot=add(box,"span",cell ? cell.cell_a1 : pad(i),next ? "slot next" : "slot");
+    if (cell) slot.title=cell.cell_a1+":"+cell.span_end_a1;
+  }
+}
+function select(index) {
+  const p=config.profiles[index], w=p.word_sink, e=p.excel_sink, f=p.file_sink;
+  buttons.forEach((b,i)=>b.setAttribute("aria-pressed",String(index===i)));
+  $("#id").textContent="PROFILE "+pad(index+1)+" / "+p.profile_id;
+  $("h1").textContent=label(p);
+  const active=$("#current");
+  active.disabled=p.profile_id===config.active_profile_id;
+  active.textContent=active.disabled ? "当前工作流" : "设为当前工作流";
+  active.onclick=()=>{ config.active_profile_id=p.profile_id; select(index); };
+  draw(p,previews[index]);
+  $("dl").replaceChildren();
+  detail("截图方式",modes[p.mode] ?? "全屏 / "+p.mode.FullScreen);
+  detail("快捷键",p.hotkey);
+  detail("复制到剪贴板",p.copy_to_clipboard ? "开启" : "关闭");
+  if (f) {
+    detail("文件命名",f.pattern+" → "+previews[index].filename);
+    detail("输出目录",f.target_dir);
+  }
+  if (w) {
+    detail("Word 布局",(w.orientation==="PortraitA4" ? "A4 纵向" : "A4 横向")+" / "+w.grid_rows_per_page+" 行 × "+w.grid_cols_per_page+" 列");
+    detail("报告路径",w.docx_path);
+  }
+  if (e) {
+    detail("Excel 布局",e.start_cell+" / 每表 "+e.max_images_per_sheet+" 图 / "+e.sheet_name_template);
+    const {Grid,Down,Right}=e.step_policy;
+    detail("单元格步进",Grid ? Grid.grid_cols+" 列网格 / 向下 "+Grid.row_step+" 行，向右 "+Grid.col_step+" 列"
+      : Down ? "向下 "+Down.row_step+" 行" : "向右 "+Right.col_step+" 列");
+    detail("台账路径",e.xlsx_path);
+  }
+}
+const buttons=config.profiles.map((p,i)=>{
+  const button=add($("nav"),"button","");
+  add(button,"span",pad(i+1),"number");
+  add(button,"span",label(p));
+  add(button,"kbd",p.hotkey);
+  button.onclick=()=>select(i);
+  return button;
+});
+$("#total").textContent=pad(buttons.length)+" PROFILES";
+$("#schema").textContent="SNAPMATRIX / SCHEMA "+pad(config.schema_version);
+$("#seq").textContent="NEXT "+String(nextSeq).padStart(4,"0");
+$("#badge").textContent=badge;
+$("#badge").title=badge;
+$(".session").hidden=!config.show_cursor_pill;
+$("#export").onclick=()=>{
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(config,null,2)],{type:"application/json"}));
+  link.download="snapmatrix.json";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+select(config.profiles.findIndex(p=>p.profile_id===config.active_profile_id));
+</script>
+</body>
+</html>
