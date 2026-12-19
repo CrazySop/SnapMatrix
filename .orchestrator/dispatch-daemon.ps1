@@ -10,6 +10,15 @@ $ErrorActionPreference = "Continue"
 $OutputEncoding = [System.Text.Encoding]::UTF8
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
+# Prevent Windows 11 Modern Standby & display idle disconnect while orchestrator daemon runs
+try {
+    Add-Type -Namespace Win32 -Name AwakeGuard -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -ErrorAction SilentlyContinue
+    [void][Win32.AwakeGuard]::SetThreadExecutionState([uint32]2147483651) # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    & powercfg.exe /change monitor-timeout-ac 0 2>$null | Out-Null
+    & powercfg.exe /change standby-timeout-ac 0 2>$null | Out-Null
+    & powercfg.exe /change hibernate-timeout-ac 0 2>$null | Out-Null
+} catch {}
+
 $OrchDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot   = [System.IO.Path]::GetFullPath((Join-Path $OrchDir ".."))
 $InboxDir   = Join-Path $OrchDir "inbox"
@@ -265,8 +274,10 @@ function Process-NextInboxTask {
             "codex" {
                 $localTaskPath = Join-Path $workdir ".agent_task.md"
                 Write-Utf8File -Path $localTaskPath -Text ([string]$task.prompt)
-                $usedModel = "codex-cli-0.178"
-                $out = Get-Content -LiteralPath $localTaskPath -Raw -Encoding UTF8 | & codex exec --approve-for-me --trust -C $workdir - 2>&1 | Out-String
+                $codexModel = if ($task.model) { [string]$task.model } else { "gpt-6.3-astra" }
+                $codexEffort = if ($task.reasoning_effort) { [string]$task.reasoning_effort } else { "max" }
+                $usedModel = "$codexModel ($codexEffort)"
+                $out = Get-Content -LiteralPath $localTaskPath -Raw -Encoding UTF8 | & codex exec --model $codexModel -c "model_reasoning_effort=`"$codexEffort`"" --approve-for-me --trust -C $workdir - 2>&1 | Out-String
                 $exitCode = $LASTEXITCODE
                 Write-Utf8File -Path $logPath -Text $out
                 Remove-Item -LiteralPath $localTaskPath -Force -ErrorAction SilentlyContinue

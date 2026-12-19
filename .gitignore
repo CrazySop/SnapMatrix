@@ -1,9 +1,14 @@
 /target/
+/target-*/
 /.worktrees/
+/.orchestrator/inbox/
 /.orchestrator/running/
 /.orchestrator/waiting_gui/
 /.orchestrator/outbox/
 /.orchestrator/archive/
+/.orchestrator/keep-host-awake.*
+/.orchestrator/activate-keep-awake.ps1
+/.orchestrator/run-*.ps1
 /.agent_task.md
 Cargo.lock
 *.pdb
