@@ -5,4 +5,5 @@
 /.orchestrator/outbox/
 /.orchestrator/archive/
 /.agent_task.md
+Cargo.lock
 *.pdb
