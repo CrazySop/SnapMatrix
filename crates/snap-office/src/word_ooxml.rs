@@ -5,7 +5,9 @@ use roxmltree::Node;
 use snap_types::{CapturedFrameMeta, PageOrientation, SnapError, WordLayoutRule};
 
 use crate::ooxml::{child, declare, insert, parse, Relationships, WORD as W};
-use crate::package::{append, error, xml, Format, Package, Shot, DRAW, REL};
+use crate::package::{append, error, xml, Package, Shot, DRAW, REL};
+
+use crate::{InsertLocation, OfficeTarget};
 
 const DOCUMENT: &str = "word/document.xml";
 const WP: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
@@ -52,8 +54,11 @@ impl Grid {
         {
             return Err(error("Invalid Word margins or padding"));
         }
-        let rows = u32::from(rule.grid_rows_per_page.max(1));
-        let cols = u32::from(rule.grid_cols_per_page.max(1));
+        let rows = u32::from(rule.grid_rows_per_page);
+        let cols = u32::from(rule.grid_cols_per_page);
+        if rows == 0 || cols == 0 {
+            return Err(error("Word rows and columns must be positive"));
+        }
         let caption = if rule.caption_template.is_some() {
             CAPTION_MM
         } else {
@@ -137,7 +142,7 @@ impl Grid {
         self.table_width / self.cols + u32::from(col < self.table_width % self.cols)
     }
 
-    fn start_table(&self, body: &mut String, page: usize) {
+    fn start_table(&self, body: &mut String, page: u32) {
         write!(body,r#"<w:tbl><w:tblPr><w:tblW w:w="{}" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders>"#,self.table_width).unwrap();
         for edge in ["top", "left", "bottom", "right", "insideH", "insideV"] {
             write!(body, r#"<w:{edge} w:val="nil"/>"#).unwrap();
@@ -175,20 +180,22 @@ fn picture(
     caption: Option<&str>,
 ) {
     let title = xml(&shot.title);
+    let tag = shot.tag();
     let line = cy.div_ceil(635);
-    write!(body,r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{line}" w:lineRule="exact"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="Snap {id}" descr="{title}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{id}" name="{media}" descr="{title}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#).unwrap();
+    write!(body,r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{line}" w:lineRule="exact"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="{id}" name="Snap {id}" descr="{title}" title="{tag}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="{id}" name="{media}" descr="{title}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#).unwrap();
     if let Some(template) = caption {
         let text = xml(&shot.expand(template));
         write!(body,r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="280" w:lineRule="exact"/><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#).unwrap();
     }
 }
 
-fn render(
+pub(crate) fn render(
     pkg: &mut Package<'_>,
     rule: &WordLayoutRule,
-    mut grid: Grid,
     shots: &[Shot],
+    current: usize,
 ) -> Result<WordInsertReport, SnapError> {
+    let mut grid = Grid::new(rule)?;
     let base = pkg
         .template_xml(DOCUMENT)?
         .unwrap_or_else(|| format!(r#"<w:document xmlns:w="{W}"><w:body/></w:document>"#));
@@ -204,9 +211,14 @@ fn render(
     if let Some(section) = section {
         grid.fit_section(section, rule.caption_template.is_some())?;
     }
-    let has_cover = template_body
+    // An empty starter paragraph in a blank DOCX is not a cover page.
+    let mut content = template_body
         .children()
-        .any(|n| n.is_element() && Some(n) != section);
+        .filter(|n| n.is_element() && Some(*n) != section);
+    let first = content.next();
+    let placeholder =
+        first.filter(|n| n.has_tag_name((W, "p")) && !n.has_children() && content.next().is_none());
+    let has_cover = first.is_some() && placeholder.is_none();
     let first_id = template_body
         .descendants()
         .filter(|n| n.has_tag_name("docPr") || n.has_tag_name("cNvPr"))
@@ -221,9 +233,12 @@ fn render(
     }
     let mut body = String::new();
     let slots = rule.slots_per_page();
-    let mut last = (0, 0);
-    for (page, chunk) in shots.chunks(slots as usize).enumerate() {
-        if page != 0 || has_cover {
+    // Emit one physical table per populated logical page. Media ordinals
+    // stay contiguous even across a jump of many pages.
+    let mut index = 0;
+    while index < shots.len() {
+        let page = shots[index].logical_slot / slots;
+        if index != 0 || has_cover {
             body.push_str(PAGE_BREAK);
         }
         grid.start_table(&mut body, page + 1);
@@ -236,9 +251,13 @@ fn render(
             .unwrap();
             for col in 0..grid.cols {
                 write!(body,r#"<w:tc><w:tcPr><w:tcW w:w="{}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>"#,grid.col_width(col)).unwrap();
-                let slot = (row * grid.cols + col) as usize;
-                if let Some(shot) = chunk.get(slot) {
-                    let ordinal = page * slots as usize + slot + 1;
+                let slot = row * grid.cols + col;
+                if let Some(shot) = shots
+                    .get(index)
+                    .filter(|s| s.logical_slot / slots == page && s.logical_slot % slots == slot)
+                {
+                    index += 1;
+                    let ordinal = index;
                     let id = first_id
                         .checked_add(ordinal)
                         .filter(|n| u32::try_from(*n).is_ok())
@@ -249,14 +268,14 @@ fn render(
                         &format!("{REL}/image"),
                         &format!("media/{media}"),
                     );
-                    last = grid.extent(shot)?;
+                    let extent = grid.extent(shot)?;
                     picture(
                         &mut body,
                         shot,
                         id,
                         &rid,
                         &media,
-                        last,
+                        extent,
                         rule.caption_template.as_deref(),
                     );
                 } else {
@@ -278,15 +297,24 @@ fn render(
         let orient = if w > h { "landscape" } else { "portrait" };
         write!(body,r#"<w:sectPr><w:pgSz w:w="{w}" w:h="{h}" w:orient="{orient}"/><w:pgMar w:top="{t}" w:right="{r}" w:bottom="{b}" w:left="{l}" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>"#).unwrap();
     }
-    pkg.xml(DOCUMENT, &insert(template_body, &body, &["sectPr"]))?;
+    let document = if let Some(empty) = placeholder {
+        let mut source = base.clone();
+        source.replace_range(empty.range(), &body);
+        source
+    } else {
+        insert(template_body, &body, &["sectPr"])
+    };
+    pkg.xml(DOCUMENT, &document)?;
     rels.write(pkg)?;
     let total_images = u32::try_from(shots.len()).map_err(error)?;
+    let shot = &shots[current];
+    let (cx_emu, cy_emu) = grid.extent(shot)?;
     Ok(WordInsertReport {
         total_images,
-        page_1based: (total_images - 1) / slots + 1,
-        slot_in_page_1based: (total_images - 1) % slots + 1,
-        cx_emu: last.0,
-        cy_emu: last.1,
+        page_1based: shot.logical_slot / slots + 1,
+        slot_in_page_1based: shot.logical_slot % slots + 1,
+        cx_emu,
+        cy_emu,
     })
 }
 
@@ -297,12 +325,15 @@ pub fn append_image_to_docx(
     meta: &CapturedFrameMeta,
     seq: u32,
 ) -> Result<WordInsertReport, SnapError> {
-    let grid = Grid::new(rule)?;
-    append(
-        &rule.docx_path,
-        Format::Word,
-        png_bytes,
+    match append(
+        OfficeTarget::Word(rule),
+        None,
+        Some(png_bytes),
         Shot::new(meta, seq),
-        |pkg, shots| render(pkg, rule, grid, shots),
-    )
+    )?
+    .location
+    {
+        InsertLocation::Word(r) => Ok(r),
+        _ => unreachable!(),
+    }
 }
