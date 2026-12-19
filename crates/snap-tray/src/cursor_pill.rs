@@ -4,16 +4,44 @@ use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use snap_capture::ScreenRect;
 use snap_types::{CursorSnapshot, OutputProfile};
 
 use crate::config_store::save_json_atomic;
 use crate::plan_preview::{excel_slot, word_slot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RememberedRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl From<ScreenRect> for RememberedRect {
+    fn from(rect: ScreenRect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+}
+
+impl From<RememberedRect> for ScreenRect {
+    fn from(rect: RememberedRect) -> Self {
+        Self::new(rect.x, rect.y, rect.width, rect.height)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorController {
     pub next_seq: u32,
     pub word_index: u32,
     pub excel_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_region: Option<RememberedRect>,
 }
 
 impl Default for CursorController {
@@ -28,6 +56,7 @@ impl CursorController {
             next_seq: seq_start,
             word_index: 0,
             excel_index: 0,
+            last_region: None,
         }
     }
 
@@ -55,6 +84,30 @@ impl CursorController {
 
     pub fn reset_all(&mut self, seq_start: u32) {
         *self = Self::new(seq_start);
+    }
+
+    pub fn apply_action(&mut self, action: &str, layout: &OutputProfile) -> Result<(), String> {
+        match action {
+            "skip-word" => self.skip_word_slot(),
+            "next-page" => {
+                let word = layout
+                    .word_sink
+                    .as_ref()
+                    .ok_or("select a profile with a Word layout")?;
+                self.force_next_word_page(word.slots_per_page());
+            }
+            "skip-excel" => self.skip_excel_cell(),
+            "next-sheet" => {
+                let excel = layout
+                    .excel_sink
+                    .as_ref()
+                    .ok_or("select a profile with an Excel layout")?;
+                self.force_next_excel_sheet(excel.max_images_per_sheet);
+            }
+            "reset" => self.reset_all(layout.file_sink.as_ref().map_or(1, |rule| rule.seq_start)),
+            _ => return Err(format!("unknown cursor action: {action}")),
+        }
+        Ok(())
     }
 
     /// A zero quota denotes a disabled sink. No fictitious page or sheet is displayed.

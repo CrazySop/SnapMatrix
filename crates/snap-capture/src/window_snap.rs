@@ -12,6 +12,13 @@ pub struct WindowCandidate {
     pub z_order: usize,
 }
 
+fn frontmost_window(x: i32, y: i32, candidates: &[WindowCandidate]) -> Option<&WindowCandidate> {
+    candidates
+        .iter()
+        .filter(|w| !w.is_cloaked && w.frame_rect.contains(x, y))
+        .min_by_key(|w| (w.z_order, w.hwnd))
+}
+
 /// Choose the frontmost visible window first. Flat control lists encode nesting
 /// geometrically. Prefer the longest strict containment chain, then smaller area.
 pub fn hit_test_target(
@@ -19,23 +26,13 @@ pub fn hit_test_target(
     cursor_y: i32,
     candidates: &[WindowCandidate],
 ) -> Option<ScreenRect> {
-    let window = candidates
-        .iter()
-        .filter(|w| !w.is_cloaked && w.frame_rect.contains(cursor_x, cursor_y))
-        .min_by_key(|w| (w.z_order, w.hwnd))?;
+    let window = frontmost_window(cursor_x, cursor_y, candidates)?;
     let mut controls: Vec<_> = window
         .child_controls
         .iter()
         .copied()
         .filter(|r| r.contains(cursor_x, cursor_y))
-        .map(|r| {
-            // Scrolled controls can extend outside the visible window.
-            let x = r.x.max(window.frame_rect.x);
-            let y = r.y.max(window.frame_rect.y);
-            let width = r.right().min(window.frame_rect.right()) - i64::from(x);
-            let height = r.bottom().min(window.frame_rect.bottom()) - i64::from(y);
-            ScreenRect::new(x, y, width as u32, height as u32)
-        })
+        .filter_map(|r| r.intersection(window.frame_rect))
         .collect();
     let area = |r: &ScreenRect| u64::from(r.width) * u64::from(r.height);
     controls.sort_by_key(area);
@@ -90,37 +87,50 @@ impl SyntheticCaptureBackend {
 }
 
 #[cfg(windows)]
-pub use win32::{capture_virtual_rect_win32, enumerate_monitors_win32, get_shadowless_window_rect};
+pub(crate) use win32::PhysicalPixels;
+#[cfg(windows)]
+pub use win32::{
+    capture_virtual_rect_win32, capture_window_win32, enumerate_monitors_win32,
+    enumerate_windows_and_controls_win32, get_shadowless_window_rect,
+    pick_window_or_control_at_cursor_win32,
+};
 
 #[cfg(windows)]
 mod win32 {
+    use super::{frontmost_window, hit_test_target, WindowCandidate};
     use crate::frame::byte_len;
     use crate::{MonitorDescriptor, RgbaFrame, ScreenRect, SnapError};
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
-    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND, LPARAM, POINT, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
         GdiFlush, GetDC, GetMonitorInfoW, MonitorFromRect, ReleaseDC, SelectObject, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
-        MONITOR_DEFAULTTONULL, SRCCOPY,
+        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, SRCCOPY,
     };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
     use windows_sys::Win32::UI::HiDpi::{
         GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, MONITORINFOF_PRIMARY};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetPhysicalCursorPos, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT,
+    };
 
     fn failed(api: &str) -> SnapError {
         SnapError::CaptureFailed(format!("{api}: {}", std::io::Error::last_os_error()))
     }
 
     // Avoid coordinate virtualization without changing the caller's process-wide DPI policy.
-    struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+    pub(crate) struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
 
     impl PhysicalPixels {
-        fn enter() -> Result<Self, SnapError> {
+        pub(crate) fn enter() -> Result<Self, SnapError> {
             let previous =
                 unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
             if previous.is_null() {
@@ -207,6 +217,14 @@ mod win32 {
             .collect()
     }
 
+    fn window_rect(hwnd: HWND) -> Result<ScreenRect, SnapError> {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return Err(failed("GetWindowRect"));
+        }
+        screen_rect(rect)
+    }
+
     pub fn get_shadowless_window_rect(hwnd: u64) -> Result<ScreenRect, SnapError> {
         let _pixels = PhysicalPixels::enter()?;
         let hwnd = usize::try_from(hwnd)
@@ -222,12 +240,97 @@ mod win32 {
                 size_of::<RECT>() as u32,
             )
         };
-        if (hr < 0 || rect.left >= rect.right || rect.top >= rect.bottom)
-            && unsafe { GetWindowRect(hwnd, &mut rect) } == 0
-        {
-            return Err(failed("GetWindowRect"));
+        if hr < 0 || rect.left >= rect.right || rect.top >= rect.bottom {
+            return window_rect(hwnd);
         }
         screen_rect(rect)
+    }
+
+    unsafe extern "system" fn collect_window(hwnd: HWND, data: LPARAM) -> i32 {
+        // Both enumerators are synchronous. Query the handles only after the callback returns.
+        unsafe { (&mut *(data as *mut Vec<HWND>)).push(hwnd) };
+        1
+    }
+
+    /// Snapshot desktop Z-order. A window may disappear between enumeration and
+    /// inspection, so skip stale handles without losing the rest of the snapshot.
+    pub fn enumerate_windows_and_controls_win32(
+        exclude_hwnd: Option<u64>,
+    ) -> Result<Vec<WindowCandidate>, SnapError> {
+        let _pixels = PhysicalPixels::enter()?;
+        let mut handles: Vec<HWND> = Vec::new();
+        let data = std::ptr::from_mut(&mut handles) as LPARAM;
+        // An empty desktop can return FALSE without setting a last error.
+        unsafe { SetLastError(0) };
+        if unsafe { EnumWindows(Some(collect_window), data) == 0 && GetLastError() != 0 } {
+            return Err(failed("EnumWindows"));
+        }
+        let mut candidates = Vec::new();
+        let mut children: Vec<HWND> = Vec::new();
+        for (z_order, hwnd) in handles.into_iter().enumerate() {
+            let id = hwnd as u64;
+            if exclude_hwnd == Some(id)
+                || unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
+                || window_rect(hwnd).is_err()
+            {
+                continue;
+            }
+            let Ok(frame_rect) = get_shadowless_window_rect(id) else {
+                continue;
+            };
+            let mut cloaked = 0_u32;
+            let hr = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED as u32,
+                    std::ptr::from_mut(&mut cloaked).cast(),
+                    size_of::<u32>() as u32,
+                )
+            };
+            let len = unsafe { GetWindowTextLengthW(hwnd) }.clamp(0, 32767);
+            let mut title = vec![0; len as usize + 1];
+            let copied = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), len + 1) };
+
+            // EnumChildWindows includes descendants and has no meaningful return value.
+            children.clear();
+            let data = std::ptr::from_mut(&mut children) as LPARAM;
+            unsafe { EnumChildWindows(hwnd, Some(collect_window), data) };
+            let child_controls = children
+                .iter()
+                .copied()
+                .filter(|&child| {
+                    Some(child as u64) != exclude_hwnd && unsafe { IsWindowVisible(child) != 0 }
+                })
+                .filter_map(|child| window_rect(child).ok()?.intersection(frame_rect))
+                .collect();
+            candidates.push(WindowCandidate {
+                hwnd: id,
+                title: String::from_utf16_lossy(&title[..copied as usize]),
+                frame_rect,
+                child_controls,
+                is_cloaked: hr >= 0 && cloaked != 0,
+                z_order,
+            });
+        }
+        Ok(candidates)
+    }
+
+    pub fn pick_window_or_control_at_cursor_win32(
+        exclude_hwnd: Option<u64>,
+    ) -> Result<(ScreenRect, u64, String), SnapError> {
+        let mut pt = POINT::default();
+        if unsafe { GetPhysicalCursorPos(&mut pt) } == 0 {
+            return Err(failed("GetPhysicalCursorPos"));
+        }
+        let candidates = enumerate_windows_and_controls_win32(exclude_hwnd)?;
+        let window = frontmost_window(pt.x, pt.y, &candidates);
+        let target = hit_test_target(pt.x, pt.y, &candidates);
+        match (window, target) {
+            (Some(w), Some(rect)) => Ok((rect, w.hwnd, w.title.clone())),
+            _ => Err(SnapError::CaptureFailed(
+                "no visible window at cursor".into(),
+            )),
+        }
     }
 
     // Each handle becomes owned as soon as its acquisition succeeds.
@@ -260,6 +363,37 @@ mod win32 {
 
     /// Use the monitor with the largest intersection for a spanning frame's DPI.
     pub fn capture_virtual_rect_win32(rect: ScreenRect) -> Result<RgbaFrame, SnapError> {
+        let _pixels = PhysicalPixels::enter()?;
+        capture_dib(rect, rect, None)
+    }
+
+    /// Windows can report success for an empty GPU surface. Fall back to the
+    /// visible desktop if printing fails or the *cropped* result contains no RGB.
+    pub fn capture_window_win32(hwnd: u64) -> Result<RgbaFrame, SnapError> {
+        let _pixels = PhysicalPixels::enter()?;
+        let shadowless = get_shadowless_window_rect(hwnd)?;
+        let handle = hwnd as HWND;
+        if let Ok(outer) = window_rect(handle) {
+            if outer.encloses(shadowless) {
+                if let Ok(frame) = capture_dib(outer, shadowless, Some(handle)) {
+                    return Ok(frame);
+                }
+            }
+        }
+        let mut frame = capture_virtual_rect_win32(shadowless)?;
+        // The screen DC's reserved byte can contain partial alpha. A window
+        // screenshot is opaque regardless of which capture path succeeded.
+        for pixel in frame.pixels.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        Ok(frame)
+    }
+
+    fn capture_dib(
+        rect: ScreenRect,
+        output: ScreenRect,
+        window: Option<HWND>,
+    ) -> Result<RgbaFrame, SnapError> {
         rect.validate()?;
         let len = byte_len(rect.width, rect.height)?;
         if len > u32::MAX as usize {
@@ -267,14 +401,18 @@ mod win32 {
                 "bitmap exceeds GDI size limit".into(),
             ));
         }
-        let _pixels = PhysicalPixels::enter()?;
         let bounds = RECT {
-            left: rect.x,
-            top: rect.y,
-            right: rect.right() as i32,
-            bottom: rect.bottom() as i32,
+            left: output.x,
+            top: output.y,
+            right: output.right() as i32,
+            bottom: output.bottom() as i32,
         };
-        let monitor = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) };
+        let fallback = if window.is_some() {
+            MONITOR_DEFAULTTONEAREST
+        } else {
+            MONITOR_DEFAULTTONULL
+        };
+        let monitor = unsafe { MonitorFromRect(&bounds, fallback) };
         if monitor.is_null() {
             return Err(SnapError::CaptureFailed(
                 "selection does not intersect a display".into(),
@@ -323,7 +461,13 @@ mod win32 {
             if surface.previous.is_null() {
                 return Err(failed("SelectObject"));
             }
-            if BitBlt(
+            if let Some(hwnd) = window {
+                // Untouched pixels must be black even for partial WM_PRINT implementations.
+                bits.cast::<u8>().write_bytes(0, len);
+                if PrintWindow(hwnd, surface.memory, PW_RENDERFULLCONTENT) == 0 {
+                    return Err(failed("PrintWindow"));
+                }
+            } else if BitBlt(
                 surface.memory,
                 0,
                 0,
@@ -342,8 +486,35 @@ mod win32 {
             }
             // Top-down 32-bpp DIB rows are already DWORD aligned. The bitmap outlives this copy.
             let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), len);
-            RgbaFrame::new(rect.width, rect.height, dpi_x, dpi_y, from_bgra(bgra))
+            let pixels = if window.is_some() {
+                printed_pixels(bgra, rect, output)?
+            } else {
+                from_bgra(bgra)
+            };
+            RgbaFrame::new(output.width, output.height, dpi_x, dpi_y, pixels)
         }
+    }
+
+    fn printed_pixels(
+        bgra: &[u8],
+        outer: ScreenRect,
+        crop: ScreenRect,
+    ) -> Result<Vec<u8>, SnapError> {
+        let x = crop.x.abs_diff(outer.x) as usize;
+        let y = crop.y.abs_diff(outer.y) as usize;
+        let mut pixels = Vec::with_capacity(byte_len(crop.width, crop.height)?);
+        let mut rgb = 0;
+        for row in y..y + crop.height as usize {
+            let start = (row * outer.width as usize + x) * 4;
+            for p in bgra[start..start + crop.width as usize * 4].chunks_exact(4) {
+                rgb |= p[0] | p[1] | p[2];
+                pixels.extend_from_slice(&[p[2], p[1], p[0], 255]);
+            }
+        }
+        if rgb == 0 {
+            return Err(SnapError::CaptureFailed("blank PrintWindow frame".into()));
+        }
+        Ok(pixels)
     }
 
     fn from_bgra(bgra: &[u8]) -> Vec<u8> {
@@ -360,6 +531,39 @@ mod win32 {
             from_bgra(&[1, 2, 3, 0, 4, 5, 6, 78]),
             [3, 2, 1, 255, 6, 5, 4, 78]
         );
+    }
+
+    #[test]
+    fn printed_crop_ignores_colored_borders_and_alpha_when_detecting_blank_frames() {
+        let outer = ScreenRect::new(-2, -3, 4, 3);
+        let crop = ScreenRect::new(-1, -2, 2, 2);
+        let mut dib = [0, 0, 0, 123].repeat(12);
+        dib[0] = 99;
+        assert!(printed_pixels(&dib, outer, crop).is_err());
+        dib[20..24].copy_from_slice(&[1, 2, 3, 0]);
+        dib[40] = 7;
+        assert_eq!(
+            printed_pixels(&dib, outer, crop).unwrap(),
+            [3, 2, 1, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 7, 255]
+        );
+    }
+
+    #[test]
+    fn live_monitor_and_window_enumeration() {
+        assert!(!enumerate_monitors_win32().unwrap().is_empty());
+        let windows = enumerate_windows_and_controls_win32(None).unwrap();
+        assert!(windows.windows(2).all(|w| w[0].z_order < w[1].z_order));
+        for window in &windows {
+            assert!(window.frame_rect.validate().is_ok());
+            assert!(window
+                .child_controls
+                .iter()
+                .all(|r| r.validate().is_ok() && window.frame_rect.encloses(*r)));
+        }
+        if let Some(first) = windows.first() {
+            let excluded = enumerate_windows_and_controls_win32(Some(first.hwnd)).unwrap();
+            assert!(!excluded.iter().any(|w| w.hwnd == first.hwnd));
+        }
     }
 }
 

@@ -100,7 +100,7 @@ fn trim_tray_working_set() -> io::Result<()> {
 
 /// Embed data as inert JSON. Escaping '<' prevents a profile from ending the
 /// script element. The page renders all user strings via textContent.
-pub fn render_offline_studio_html(config: &SnapMatrixConfig, cursor: &CursorSnapshot) -> String {
+pub(crate) fn studio_data(config: &SnapMatrixConfig, cursor: &CursorSnapshot) -> serde_json::Value {
     // The diagram shows one page/sheet from its origin, using the same rules as the CLI.
     let start = CursorController::new(cursor.next_seq);
     let previews: Vec<_> = config
@@ -117,14 +117,31 @@ pub fn render_offline_studio_html(config: &SnapMatrixConfig, cursor: &CursorSnap
             Some(serde_json::json!({ "filename": plan.first()?.filename, "cells": cells }))
         })
         .collect();
-    let data = serde_json::json!({
+    serde_json::json!({
         "config": config,
         "previews": previews,
         "wordSlot": cursor.word_slot_in_page_1based,
         "excelSlot": cursor.excel_slot_in_sheet_1based,
         "badge": format_pill_badge(cursor),
         "nextSeq": cursor.next_seq,
-    });
-    include_str!("studio.html")
-        .replace("/*STUDIO_DATA*/", &data.to_string().replace('<', "\\u003c"))
+    })
+}
+
+pub(crate) fn render_studio(data: &serde_json::Value) -> String {
+    let template = include_str!("studio.html");
+    let template = if data.get("apiToken").is_some() {
+        template
+            .replace("/*STUDIO_LIVE*/", include_str!("studio_live.js"))
+            .replace(
+                "default-src 'none';",
+                "default-src 'none'; connect-src 'self';",
+            )
+    } else {
+        template.replace("/*STUDIO_LIVE*/", "")
+    };
+    template.replace("/*STUDIO_DATA*/", &data.to_string().replace('<', "\\u003c"))
+}
+
+pub fn render_offline_studio_html(config: &SnapMatrixConfig, cursor: &CursorSnapshot) -> String {
+    render_studio(&studio_data(config, cursor))
 }

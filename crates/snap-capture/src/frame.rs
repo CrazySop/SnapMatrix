@@ -52,6 +52,60 @@ impl RgbaFrame {
         (y as usize * self.width as usize + x as usize) * 4
     }
 
+    pub fn is_fully_opaque(&self) -> bool {
+        self.validate().is_ok() && self.pixels.chunks_exact(4).all(|p| p[3] == 255)
+    }
+
+    /// Average the exact source area covered by each output pixel. Weight RGB by
+    /// alpha so that transparent neighbors cannot tint the visible edges.
+    pub fn downscale_to_max_edge(&self, max_long_edge_px: u32) -> Result<Self, SnapError> {
+        self.validate()?;
+        if max_long_edge_px == 0 {
+            return Err(SnapError::CaptureFailed("zero image size limit".into()));
+        }
+        let long = self.width.max(self.height);
+        if long <= max_long_edge_px {
+            return Ok(self.clone());
+        }
+        let scale = |n: u32| {
+            ((u64::from(n) * u64::from(max_long_edge_px) + u64::from(long / 2)) / u64::from(long))
+                .max(1) as u32
+        };
+        let (width, height) = (scale(self.width), scale(self.height));
+        let mut pixels = Vec::with_capacity(byte_len(width, height)?);
+
+        // In units of 1/dst, both pixel boundaries and overlaps are integers.
+        let coverage = |index: u32, src: u32, dst: u32| {
+            let dst = u64::from(dst);
+            let start = u64::from(index) * u64::from(src);
+            let end = start + u64::from(src);
+            (start / dst..end.div_ceil(dst)).map(move |i| {
+                let overlap = end.min((i + 1) * dst) - start.max(i * dst);
+                (i as u32, overlap as f64)
+            })
+        };
+        let area = f64::from(self.width) * f64::from(self.height);
+        for y in 0..height {
+            for x in 0..width {
+                let mut rgb = [0.0; 3];
+                let mut alpha = 0.0;
+                for (sy, dy) in coverage(y, self.height, height) {
+                    for (sx, dx) in coverage(x, self.width, width) {
+                        let i = self.offset(sx, sy);
+                        let weight = dx * dy * f64::from(self.pixels[i + 3]);
+                        alpha += weight;
+                        for (sum, &value) in rgb.iter_mut().zip(&self.pixels[i..i + 3]) {
+                            *sum += weight * f64::from(value);
+                        }
+                    }
+                }
+                pixels.extend(rgb.map(|sum| (sum / alpha.max(1.0)).round() as u8));
+                pixels.push((alpha / area).round() as u8);
+            }
+        }
+        Self::new(width, height, self.dpi_x, self.dpi_y, pixels)
+    }
+
     pub fn crop_rect(&self, rect: ScreenRect) -> Result<Self, SnapError> {
         self.validate()?;
         rect.validate()?;
@@ -107,7 +161,7 @@ impl RgbaFrame {
         Self::new(side, side, self.dpi_x, self.dpi_y, pixels)
     }
 
-    fn paint(&mut self, x: i64, y: i64, color: [u8; 4]) {
+    pub(crate) fn paint(&mut self, x: i64, y: i64, color: [u8; 4]) {
         if (0..i64::from(self.width)).contains(&x) && (0..i64::from(self.height)).contains(&y) {
             let i = self.offset(x as u32, y as u32);
             self.pixels[i..i + 4].copy_from_slice(&color);
@@ -178,8 +232,12 @@ pub fn apply_annotations(
                     }
                 }
             }
-            AnnotationPrimitive::StepBadge(number) => badge(frame, number),
-            AnnotationPrimitive::Mosaic { block_px } => mosaic(frame, block_px),
+            AnnotationPrimitive::StepBadge(number) => badge(frame, number, (0, 0), 1),
+            AnnotationPrimitive::Mosaic { block_px } => mosaic(
+                frame,
+                block_px,
+                ScreenRect::new(0, 0, frame.width, frame.height),
+            ),
         }
     }
     Ok(())
@@ -201,7 +259,7 @@ fn line(frame: &mut RgbaFrame, a: (f64, f64), b: (f64, f64), color: [u8; 4]) {
     }
 }
 
-fn badge(frame: &mut RgbaFrame, number: u32) {
+pub(crate) fn draw_numbers(frame: &mut RgbaFrame, text: &str, x: i64, y: i64, scale: i64) {
     // Five rows of three bits per digit. No font engine or system fonts needed.
     const DIGITS: [[u8; 5]; 10] = [
         [7, 5, 5, 5, 7],
@@ -215,35 +273,56 @@ fn badge(frame: &mut RgbaFrame, number: u32) {
         [7, 5, 7, 5, 7],
         [7, 5, 7, 1, 7],
     ];
-    let text = number.to_string();
-    let width = 4 * text.len() as i64 + 3;
-    for y in 0..9 {
-        for x in 0..width {
-            if (y == 0 || y == 8) && (x == 0 || x == width - 1) {
-                continue;
-            }
-            frame.paint(x, y, [214, 36, 50, 255]);
-        }
-    }
     for (i, digit) in text.bytes().enumerate() {
-        for (row, bits) in DIGITS[(digit - b'0') as usize].iter().enumerate() {
+        let glyph = match digit {
+            b'0'..=b'9' => DIGITS[(digit - b'0') as usize],
+            b'-' => [0, 0, 7, 0, 0],
+            b',' => [0, 0, 0, 2, 4],
+            b'x' => [0, 5, 2, 5, 0],
+            _ => continue,
+        };
+        for (row, bits) in glyph.iter().enumerate() {
             for col in 0..3 {
                 if bits & (4 >> col) != 0 {
-                    frame.paint(2 + 4 * i as i64 + col, 2 + row as i64, [255; 4]);
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            frame.paint(
+                                x + (4 * i as i64 + col) * scale + dx,
+                                y + row as i64 * scale + dy,
+                                [255; 4],
+                            );
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-fn mosaic(frame: &mut RgbaFrame, block: u32) {
+pub(crate) fn badge(frame: &mut RgbaFrame, number: u32, (x, y): (i64, i64), scale: i64) {
+    let text = number.to_string();
+    let width = (4 * text.len() as i64 + 3) * scale;
+    let height = 9 * scale;
+    for row in 0..height {
+        for col in 0..width {
+            if (row < scale || row >= height - scale) && (col < scale || col >= width - scale) {
+                continue;
+            }
+            frame.paint(x + col, y + row, [214, 36, 50, 255]);
+        }
+    }
+    draw_numbers(frame, &text, x + 2 * scale, y + 2 * scale, scale);
+}
+
+/// The caller has already clipped the block region to the frame.
+pub(crate) fn mosaic(frame: &mut RgbaFrame, block: u32, rect: ScreenRect) {
     if block < 2 {
         return;
     }
-    for y in (0..frame.height).step_by(block as usize) {
-        let bottom = y.saturating_add(block).min(frame.height);
-        for x in (0..frame.width).step_by(block as usize) {
-            let right = x.saturating_add(block).min(frame.width);
+    for y in (rect.y as u32..rect.bottom() as u32).step_by(block as usize) {
+        let bottom = y.saturating_add(block).min(rect.bottom() as u32);
+        for x in (rect.x as u32..rect.right() as u32).step_by(block as usize) {
+            let right = x.saturating_add(block).min(rect.right() as u32);
             let mut sum = [0_u64; 4];
             let count = u64::from(right - x) * u64::from(bottom - y);
             for row in y..bottom {
@@ -291,6 +370,46 @@ mod tests {
         assert!(frame.validate().is_err());
         assert_eq!(frame.rgb_hex_at(0, 0), "");
         assert!(apply_annotations(&mut frame, &[AnnotationPrimitive::StepBadge(2)]).is_err());
+        assert!(!frame.is_fully_opaque());
+        assert!(frame.downscale_to_max_edge(100).is_err());
+    }
+
+    #[test]
+    fn opacity_and_box_filter_cover_fractional_pixels_and_preserve_dpi() {
+        let mut frame = grid();
+        assert!(!frame.is_fully_opaque());
+        for p in frame.pixels.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        assert!(frame.is_fully_opaque());
+        let small = frame.downscale_to_max_edge(2).unwrap();
+        assert_eq!(
+            (small.width, small.height, small.dpi_x, small.dpi_y),
+            (2, 1, 144, 192)
+        );
+        // Each output includes half the middle column and both input rows.
+        assert_eq!(small.pixels, [18, 171, 255, 255, 32, 171, 255, 255]);
+        assert_eq!(
+            frame.downscale_to_max_edge(1).unwrap().pixels,
+            [25, 171, 255, 255]
+        );
+        assert_eq!(frame.downscale_to_max_edge(3).unwrap(), frame);
+        assert_eq!(frame.downscale_to_max_edge(u32::MAX).unwrap(), frame);
+        assert!(matches!(
+            frame.downscale_to_max_edge(0),
+            Err(SnapError::CaptureFailed(_))
+        ));
+    }
+
+    #[test]
+    fn downscale_keeps_thin_images_and_ignores_hidden_rgb() {
+        let portrait = RgbaFrame::new(3, 8, 96, 96, vec![255; 3 * 8 * 4]).unwrap();
+        let small = portrait.downscale_to_max_edge(5).unwrap();
+        assert_eq!((small.width, small.height), (2, 5));
+        let line = RgbaFrame::new(1, 4, 96, 96, [255, 0, 0, 0, 0, 0, 255, 255].repeat(2)).unwrap();
+        let small = line.downscale_to_max_edge(1).unwrap();
+        assert_eq!((small.width, small.height), (1, 1));
+        assert_eq!(small.pixels, [0, 0, 255, 128]);
     }
 
     #[test]

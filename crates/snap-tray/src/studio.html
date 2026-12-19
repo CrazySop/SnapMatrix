@@ -17,8 +17,26 @@ header{height:90px;border-bottom:2px solid var(--ink)}
 .logo{width:27px;height:27px;background:linear-gradient(90deg,transparent 44%,var(--paper) 44% 56%,transparent 56%),linear-gradient(transparent 44%,var(--paper) 44% 56%,transparent 56%),var(--accent)}
 button{font:inherit;cursor:pointer;border:0;background:none;color:inherit;text-align:left}
 button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
-#export{background:var(--ink);color:white;padding:10px 17px;font-size:13px;font-weight:bold}
-#export:hover{background:var(--accent)}
+#export,#save{background:var(--ink);color:white;padding:10px 17px;font-size:13px;font-weight:bold}
+#export:hover,#save:hover{background:#b02b18}
+.actions,.steps{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.live header{position:sticky;top:0;z-index:1;background:var(--paper)}
+.live #export,.steps button,#close{border:1px solid var(--line);color:var(--ink);background:none;padding:7px 10px;font-size:13px}
+.live #export:hover,.steps button:hover,#close:hover{background:#e9eae5}
+.steps{margin-top:14px}
+.live #badge{border-radius:6px;background:#0f172a;width:100%;height:auto;line-height:1.6;white-space:normal;overflow-wrap:anywhere;padding:8px;font-size:12px}
+#status{color:#3d5945;font-size:13px;max-width:32vw;overflow-wrap:anywhere}
+#status.error{color:#b02b18}
+fieldset{padding:12px 0 0;margin:22px 0 0;min-width:0;border:0;border-top:1px solid var(--ink)}
+legend{padding:0 12px 0 0;font-weight:bold}
+.fields{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+label{font-size:13px;color:var(--muted);display:grid;gap:5px;align-content:end}
+label.wide{grid-column:span 2}
+input,select{min-width:0;width:100%;height:36px;padding:0 8px;border:1px solid #bdbfb8;background:white;color:var(--ink);font:14px var(--mono)}
+input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+label.check{display:flex;align-items:center;gap:8px;height:36px;color:var(--ink)}
+input[type=checkbox]{accent-color:var(--ink);width:16px;margin:0}
+button:disabled{cursor:default;opacity:.65}
 main{display:grid;grid-template-columns:minmax(290px,31%) minmax(0,1fr);gap:5%;margin:42px 0}
 small,code,kbd,.number,.tag{font:13px/1.45 var(--mono)}
 small,.number,dt,.tag{color:var(--muted)}
@@ -54,14 +72,18 @@ dt{font-size:13px}
 dd{overflow-wrap:anywhere;font:14px/1.55 var(--mono)}
 footer{padding-top:16px;border-top:1px solid var(--ink);font-size:12px;color:var(--muted);flex-wrap:wrap}
 @media(max-width:800px){main{display:block;margin:24px 0}nav{margin:12px 0}nav button{min-height:48px;padding:9px 12px}.session{padding:12px 0 22px;border:0}.brand span{display:none}header{height:70px}#visual{min-height:220px}#matrix{width:62%;height:140px}}
+@media(max-width:1050px){.fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:680px){.live header{height:auto;flex-wrap:wrap;padding:12px 0;gap:8px}.live .actions{width:100%}#status{order:1;max-width:100%}.live #export,#save,#close{padding:8px}.live h1{margin-bottom:12px}}
 </style>
 </head>
 <body>
 <header>
   <div class="brand"><i class="logo"></i><strong>SnapMatrix</strong><span>Rule Studio</span></div>
+  <div class="actions">
   <button id="export">导出配置
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4"/></svg>
   </button>
+  </div>
 </header>
 <main>
   <aside>
@@ -84,7 +106,9 @@ footer{padding-top:16px;border-top:1px solid var(--ink);font-size:12px;color:var
 <script>
 "use strict";
 const $ = selector => document.querySelector(selector);
-const {config,badge,nextSeq,previews,wordSlot,excelSlot} = JSON.parse($("#data").textContent);
+const STUDIO_DATA = JSON.parse($("#data").textContent);
+let {config,badge,nextSeq,previews,wordSlot,excelSlot} = STUDIO_DATA;
+let selected=0, editProfile=null, markDirty=()=>{};
 const pad = num => String(num).padStart(2,"0");
 const names = new Map([["clipboard","区域剪贴板"],["window","窗口归档"],["word","Word 报告"],["excel","Excel 台账"],["repeat","重复截取"]]);
 const label = p => names.get(p.profile_id) || p.profile_id;
@@ -128,6 +152,7 @@ function draw(p,preview) {
   }
 }
 function select(index) {
+  selected=index;
   const p=config.profiles[index], w=p.word_sink, e=p.excel_sink, f=p.file_sink;
   buttons.forEach((b,i)=>b.setAttribute("aria-pressed",String(index===i)));
   $("#id").textContent="PROFILE "+pad(index+1)+" / "+p.profile_id;
@@ -135,7 +160,7 @@ function select(index) {
   const active=$("#current");
   active.disabled=p.profile_id===config.active_profile_id;
   active.textContent=active.disabled ? "当前工作流" : "设为当前工作流";
-  active.onclick=()=>{ config.active_profile_id=p.profile_id; select(index); };
+  active.onclick=()=>{ config.active_profile_id=p.profile_id; markDirty(); select(index); };
   draw(p,previews[index]);
   $("dl").replaceChildren();
   detail("截图方式",modes[p.mode] ?? "全屏 / "+p.mode.FullScreen);
@@ -156,6 +181,7 @@ function select(index) {
       : Down ? "向下 "+Down.row_step+" 行" : "向右 "+Right.col_step+" 列");
     detail("台账路径",e.xlsx_path);
   }
+  if (editProfile) editProfile(p);
 }
 const buttons=config.profiles.map((p,i)=>{
   const button=add($("nav"),"button","");
@@ -178,6 +204,7 @@ $("#export").onclick=()=>{
   link.click();
   setTimeout(()=>URL.revokeObjectURL(link.href),1000);
 };
+/*STUDIO_LIVE*/
 select(config.profiles.findIndex(p=>p.profile_id===config.active_profile_id));
 </script>
 </body>

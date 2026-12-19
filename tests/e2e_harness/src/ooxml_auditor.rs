@@ -54,11 +54,13 @@ pub struct DocxAuditSummary {
     pub max_aspect_error: f64,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct XlsxAuditSummary {
     pub sheet_names: Vec<String>,
     pub anchors_per_sheet: Vec<usize>,
     pub anchors: usize,
+    /// Maximum relative error across pictures with explicit DrawingML insets.
+    pub max_aspect_error: f64,
 }
 
 fn one<'a, 'i>(
@@ -346,6 +348,83 @@ impl CellBox {
     }
 }
 
+fn excel_aspect_error(
+    anchor: Node<'_, '_>,
+    part: &str,
+    rule: &ExcelLayoutRule,
+    (width, height): (u32, u32),
+    shot: usize,
+) -> AuditResult<f64> {
+    let mut fills = anchor
+        .descendants()
+        .filter(|n| n.has_tag_name((A, "fillRect")));
+    let Some(fill) = fills.next() else {
+        return Ok(0.0);
+    };
+    if fills.next().is_some() {
+        return Err(AuditFailure::new(
+            part,
+            format!("shot {shot}: duplicate fillRect"),
+        ));
+    }
+    // Older raw-XML fixtures omit the insets entirely. Once any is supplied,
+    // missing sides have DrawingML's zero default, including on a full-width fit.
+    if ["l", "t", "r", "b"]
+        .iter()
+        .all(|&key| !fill.has_attribute(key))
+    {
+        return Ok(0.0);
+    }
+    let invalid = || {
+        AuditFailure::new(
+            part,
+            format!("shot {shot}: invalid fillRect or anchor padding"),
+        )
+    };
+    let inset = |key| {
+        fill.attribute(key)
+            .unwrap_or("0")
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v < 100_000)
+            .map(u128::from)
+            .ok_or_else(invalid)
+    };
+    let pad = u128::from(rule.inner_margin_px) * 9_525;
+    for (name, expected) in [("from", pad), ("to", 0)] {
+        let marker = child(anchor, part, XDR, name)?;
+        for axis in ["colOff", "rowOff"] {
+            let offset = child(marker, part, XDR, axis)?
+                .text()
+                .and_then(|s| s.trim().parse::<u128>().ok());
+            if offset != Some(expected) {
+                return Err(invalid());
+            }
+        }
+    }
+    // Default columns are 64 px and rows 20 px at 96 dpi. Only the leading
+    // margin is in the anchor. The opposite margin is part of fillRect.
+    let extent = |cells: u16, pixels: u128, a, b| -> AuditResult<u128> {
+        let full = u128::from(cells) * pixels * 9_525;
+        let insets = inset(a)? + inset(b)?;
+        if full <= 2 * pad || insets >= 100_000 {
+            return Err(invalid());
+        }
+        Ok((full - pad) * (100_000 - insets))
+    };
+    // Compare exact cross-products of the encoded, already rounded percentages.
+    let actual = extent(rule.cell_span.1, 64, "l", "r")? * u128::from(height);
+    let expected = extent(rule.cell_span.0, 20, "t", "b")? * u128::from(width);
+    let delta = actual.abs_diff(expected);
+    if delta * 200 > expected {
+        return Err(AuditFailure::new(
+            part,
+            format!("shot {shot}: aspect ratio error exceeds 0.5%"),
+        ));
+    }
+    Ok(delta as f64 / expected as f64)
+}
+
 fn audit_drawing(
     zip: &mut Package<'_>,
     part: &str,
@@ -353,7 +432,7 @@ fn audit_drawing(
     sheet: usize,
     first: usize,
     count: usize,
-) -> AuditResult<()> {
+) -> AuditResult<f64> {
     let text = xml(zip, part)?;
     let doc = parse(part, &text, (XDR, "wsDr"))?;
     let root = doc.root_element();
@@ -378,6 +457,7 @@ fn audit_drawing(
     };
     let check_overlap = lint_excel_rule_overlap(rule).is_empty();
     let mut boxes = Vec::new();
+    let mut max_error = 0.0_f64;
     for (local, anchor) in anchors.enumerate() {
         let idx = first + local;
         if !anchor.has_tag_name((XDR, "twoCellAnchor")) || anchor.attribute("editAs") != Some(mode)
@@ -415,9 +495,11 @@ fn audit_drawing(
             ));
         }
         let path = rels.target(blip(anchor, part)?, "image")?;
-        png_size(zip, path, "xl/media/")?;
+        let size = png_size(zip, path, "xl/media/")?;
+        max_error = max_error.max(excel_aspect_error(anchor, part, rule, size, idx)?);
     }
-    check_embeds(root, part, count)
+    check_embeds(root, part, count)?;
+    Ok(max_error)
 }
 
 fn numbered_parts(zip: &Package<'_>, prefix: &str) -> HashSet<String> {
@@ -494,7 +576,8 @@ pub fn audit_xlsx_bytes(
             ));
         }
         let count = quota.min(expected_shots - summary.anchors);
-        audit_drawing(&mut zip, &drawing, rule, index, summary.anchors, count)?;
+        let error = audit_drawing(&mut zip, &drawing, rule, index, summary.anchors, count)?;
+        summary.max_aspect_error = summary.max_aspect_error.max(error);
         summary.sheet_names.push(name.to_owned());
         summary.anchors_per_sheet.push(count);
         summary.anchors += count;

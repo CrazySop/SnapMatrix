@@ -14,6 +14,32 @@ use snap_types::{
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageOptimizationDto {
+    #[serde(default = "enabled")]
+    pub strip_opaque_alpha_rgb24: bool,
+    #[serde(default)]
+    pub max_long_edge_px: Option<u32>,
+}
+
+impl Default for ImageOptimizationDto {
+    fn default() -> Self {
+        Self {
+            strip_opaque_alpha_rgb24: true,
+            max_long_edge_px: None,
+        }
+    }
+}
+
+impl From<ImageOptimizationDto> for snap_capture::ImageEncodeOptions {
+    fn from(dto: ImageOptimizationDto) -> Self {
+        Self {
+            strip_opaque_alpha_rgb24: dto.strip_opaque_alpha_rgb24,
+            max_long_edge_px: dto.max_long_edge_px,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapMatrixConfig {
     pub schema_version: u32,
@@ -22,6 +48,8 @@ pub struct SnapMatrixConfig {
     pub destroy_webview_on_studio_close: bool,
     #[serde(default = "enabled")]
     pub show_cursor_pill: bool,
+    #[serde(default)]
+    pub image_optimization: ImageOptimizationDto,
     pub profiles: Vec<ProfileDto>,
 }
 
@@ -202,6 +230,8 @@ impl TryFrom<ExcelDto> for ExcelLayoutRule {
         if rows == 0 || cols == 0 {
             return Err("cell_span dimensions must be positive".into());
         }
+        snap_office::compute_excel_aspect_fill_rect(dto.cell_span, dto.inner_margin_px, 1, 1)
+            .map_err(|e| e.to_string())?;
         // Bound both axes before calling the shared u32 slot arithmetic. The final
         // partial grid row may not contain the rightmost occupied column.
         let last = dto.max_images_per_sheet - 1;
@@ -284,6 +314,24 @@ impl TryFrom<&ProfileDto> for OutputProfile {
             if word.grid_rows_per_page == 0 || word.grid_cols_per_page == 0 {
                 return Err("Word grid dimensions must be positive".into());
             }
+            let (t, r, b, l) = word.page_margins_mm;
+            let pad = word.cell_padding_mm;
+            let (width, height) = match word.orientation {
+                PageOrientation::PortraitA4 => (210., 297.),
+                PageOrientation::LandscapeA4 => (297., 210.),
+            };
+            let caption = if word.caption_template.is_some() {
+                6.
+            } else {
+                0.
+            };
+            if [t, r, b, l, pad].iter().any(|v| !v.is_finite() || *v < 0.)
+                || word.grid_cols_per_page > 63
+                || l + r + f32::from(word.grid_cols_per_page) * 2. * pad >= width
+                || t + b + f32::from(word.grid_rows_per_page) * (2. * pad + caption) >= height
+            {
+                return Err("invalid Word margins, padding or grid for A4".into());
+            }
         }
         Ok(Self {
             profile_id: profile.profile_id.clone(),
@@ -309,6 +357,9 @@ impl SnapMatrixConfig {
                 self.schema_version
             ));
         }
+        if self.image_optimization.max_long_edge_px == Some(0) {
+            return Err("max_long_edge_px must be positive or null".into());
+        }
         let mut ids = HashSet::new();
         let mut hotkeys = HashSet::new();
         for dto in &self.profiles {
@@ -316,15 +367,7 @@ impl SnapMatrixConfig {
             if !ids.insert(dto.profile_id.as_str()) {
                 return Err(format!("duplicate profile ID: {}", dto.profile_id));
             }
-            let mut keys: Vec<_> = dto
-                .hotkey
-                .split('+')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .collect();
-            if keys.iter().any(String::is_empty) {
-                return Err(format!("invalid hotkey: {}", dto.hotkey));
-            }
-            keys.sort_unstable();
+            let keys = snap_capture::parse_hotkey(&dto.hotkey).map_err(|e| e.to_string())?;
             if !hotkeys.insert(keys) {
                 return Err(format!("duplicate hotkey: {}", dto.hotkey));
             }
@@ -348,6 +391,25 @@ impl SnapMatrixConfig {
 
     pub fn active_profile(&self) -> Result<OutputProfile, String> {
         self.profile(&self.active_profile_id)
+    }
+
+    /// The pill can display both sinks even when the active profile is clipboard-only.
+    /// Only borrow a missing layout if the session has a single unambiguous choice.
+    pub fn session_layout(&self) -> Result<OutputProfile, String> {
+        let mut active = self.active_profile()?;
+        let mut words = self.profiles.iter().filter_map(|p| p.word_sink.as_ref());
+        if active.word_sink.is_none() {
+            if let (Some(word), None) = (words.next(), words.next()) {
+                active.word_sink = Some(word.clone().into());
+            }
+        }
+        let mut sheets = self.profiles.iter().filter_map(|p| p.excel_sink.as_ref());
+        if active.excel_sink.is_none() {
+            if let (Some(excel), None) = (sheets.next(), sheets.next()) {
+                active.excel_sink = Some(excel.clone().try_into()?);
+            }
+        }
+        Ok(active)
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
@@ -449,6 +511,7 @@ pub fn default_industrial_config(base_output_dir: &Path) -> SnapMatrixConfig {
         active_profile_id: clipboard.profile_id.clone(),
         destroy_webview_on_studio_close: true,
         show_cursor_pill: true,
+        image_optimization: ImageOptimizationDto::default(),
         profiles: vec![clipboard, archive, word, excel, repeat],
     }
 }
