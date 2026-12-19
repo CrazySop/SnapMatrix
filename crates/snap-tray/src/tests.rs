@@ -35,7 +35,7 @@ fn five_workflows_round_trip_through_json_and_shared_types() {
     assert_eq!(
         keys,
         [
-            "F1",
+            "Ctrl+Alt+A",
             "Alt+PrtSc",
             "Ctrl+Shift+W",
             "Ctrl+Shift+E",

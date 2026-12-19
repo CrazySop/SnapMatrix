@@ -735,6 +735,9 @@ impl Overlay {
         if ctrl && k == kb::VK_S {
             return Ok(Some(Request::Publish(Output::Save)));
         }
+        if ctrl && k == kb::VK_T {
+            return Ok(Some(Request::Publish(Output::Pin)));
+        }
         if native::key(kb::VK_MENU) && (kb::VK_1..=kb::VK_3).contains(&k) {
             return Ok(self.switch((k - kb::VK_1) as usize, false));
         }

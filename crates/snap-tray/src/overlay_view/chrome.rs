@@ -35,7 +35,7 @@ pub const NAMES: [&str; 16] = [
     "序号  3",
     "撤销  Ctrl+Z",
     "重做  Ctrl+Y",
-    "贴图  F3",
+    "贴图  Ctrl+T",
     "另存为  Ctrl+S",
     "送入 Word",
     "送入 Excel",

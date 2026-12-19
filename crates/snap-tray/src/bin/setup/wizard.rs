@@ -155,7 +155,7 @@ fn paint(hwnd: HWND) {
         for (text, top, bottom, height, weight, color) in [
             ("安装 SnapMatrix", 12, 48, 25, FW_SEMIBOLD, 0x00ffffff),
             (
-                "F1 截图，F3 贴图，可选 Word 和 Excel 连拍取证",
+                "Ctrl+Alt+A 截图，Ctrl+Alt+T 贴图，可选 Word 和 Excel 连拍取证",
                 47,
                 73,
                 14,

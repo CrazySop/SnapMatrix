@@ -105,10 +105,10 @@ pub struct Binding {
 pub fn bindings_v2() -> Vec<Binding> {
     use Action::{Capture, Fullscreen, Launcher, Pin, RestorePins, Window};
     [
-        (Capture, "F1"),
-        (Window, "F2"),
-        (Pin, "F3"),
-        (Fullscreen, "F4"),
+        (Capture, "Ctrl+Alt+A"),
+        (Window, "Ctrl+Alt+W"),
+        (Pin, "Ctrl+Alt+T"),
+        (Fullscreen, "Ctrl+Alt+F"),
         (Launcher, "Ctrl+Alt+S"),
         (RestorePins, "Ctrl+Alt+P"),
     ]
@@ -145,8 +145,9 @@ fn import_bindings(profiles: &[ProfileDto]) -> Vec<Binding> {
         let Ok(hotkey) = snap_capture::parse_hotkey(&p.hotkey) else {
             continue;
         };
+        let default_clip_key = snap_capture::parse_hotkey("Ctrl+Alt+A").ok();
         if p.profile_id == "clipboard"
-            && hotkey == (Default::default(), 0x70)
+            && (hotkey == (Default::default(), 0x70) || Some(hotkey) == default_clip_key)
             && p.mode == CaptureMode::RegionInteractive
             && p.copy_to_clipboard
             && p.file_sink.is_none()
@@ -765,7 +766,7 @@ pub fn default_industrial_config(base_output_dir: &Path) -> SnapMatrixConfig {
     let clipboard = ProfileDto {
         copy_to_clipboard: true,
         file_sink: None,
-        ..workflow("clipboard", "F1", CaptureMode::RegionInteractive)
+        ..workflow("clipboard", "Ctrl+Alt+A", CaptureMode::RegionInteractive)
     };
     let archive = workflow("window", "Alt+PrtSc", CaptureMode::ActiveWindowShadowless);
     let mut word = workflow("word", "Ctrl+Shift+W", CaptureMode::RegionInteractive);
@@ -829,7 +830,7 @@ mod migration {
         let mut old = default_industrial_config(Path::new("证据"));
         old.show_cursor_pill = true;
         old.schema_version = 1;
-        old.profiles[1].hotkey = "F2".into();
+        old.profiles[1].hotkey = "Ctrl+Alt+W".into();
         let mut json = serde_json::to_value(&old).unwrap();
         for field in [
             "ui",
@@ -847,7 +848,7 @@ mod migration {
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(v2.profiles, old.profiles);
         assert_eq!(v2.bindings[1].key, None);
-        assert_eq!(v2.bindings[6].key.as_deref(), Some("F2"));
+        assert_eq!(v2.bindings[6].key.as_deref(), Some("Ctrl+Alt+W"));
         assert_eq!(v2.bindings[6].action, Action::Profile("window".into()));
         v2.save(&path).unwrap();
         v2.ui.drag_card = true;
@@ -866,7 +867,14 @@ mod migration {
             rows.iter()
                 .filter_map(|b| b.key.as_deref())
                 .collect::<Vec<_>>(),
-            ["F1", "F2", "F3", "F4", "Ctrl+Alt+S", "Ctrl+Alt+P"]
+            [
+                "Ctrl+Alt+A",
+                "Ctrl+Alt+W",
+                "Ctrl+Alt+T",
+                "Ctrl+Alt+F",
+                "Ctrl+Alt+S",
+                "Ctrl+Alt+P"
+            ]
         );
         assert!(binding_issues(&rows).is_empty());
         rows[1].key = Some("Alt + control + s".into());
