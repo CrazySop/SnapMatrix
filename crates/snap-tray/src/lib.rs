@@ -2,6 +2,8 @@
 pub mod config_store;
 pub mod cursor_pill;
 pub mod daemon_win32;
+#[cfg(windows)]
+mod icon;
 pub mod pipeline;
 pub mod plan_preview;
 pub mod studio_host;
@@ -11,7 +13,8 @@ pub mod studio_server;
 mod tests;
 
 pub use config_store::{
-    default_industrial_config, ImageOptimizationDto, ProfileDto, SnapMatrixConfig,
+    default_industrial_config, resolve_default_paths, ImageOptimizationDto, ProfileDto,
+    SnapMatrixConfig,
 };
 pub use cursor_pill::{format_pill_badge, CursorController, RememberedRect};
 pub use pipeline::{execute_capture_shot, execute_capture_shot_with_options, ShotExecutionSummary};
