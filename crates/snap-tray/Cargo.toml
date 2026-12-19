@@ -1,0 +1,10 @@
+[package]
+name = "snap-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+snap-types = { path = "../snap-types" }
+snap-capture = { path = "../snap-capture" }
+snap-office = { path = "../snap-office" }

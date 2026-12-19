@@ -1,0 +1,8 @@
+/target/
+/.worktrees/
+/.orchestrator/running/
+/.orchestrator/waiting_gui/
+/.orchestrator/outbox/
+/.orchestrator/archive/
+/.agent_task.md
+*.pdb
