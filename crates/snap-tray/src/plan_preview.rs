@@ -34,12 +34,7 @@ pub(crate) fn word_slot(rule: &WordLayoutRule, index: u32) -> (u32, u32) {
 
 pub(crate) fn excel_slot(rule: &ExcelLayoutRule, index: u32) -> (String, CellCoord) {
     let (sheet, cell) = rule.resolve_slot(index);
-    let name = expand(
-        &rule.sheet_name_template,
-        "sheet_seq",
-        sheet.saturating_add(1),
-        1,
-    );
+    let name = snap_office::sheet_name(rule, sheet.saturating_add(1));
     (name, cell)
 }
 

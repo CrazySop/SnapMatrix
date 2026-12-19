@@ -213,21 +213,49 @@ pub fn audit_docx_bytes(
     Ok(summary)
 }
 
-fn sheet_name(template: &str, seq: usize) -> AuditResult<String> {
-    let Some((prefix, tail)) = template.split_once("{sheet_seq") else {
-        return Ok(template.to_owned());
+// Derive the expected tab independently of the writer. Only these two fields
+// are recognized. A missing or overlong expansion needs a unique suffix.
+fn sheet_name(template: &str, seq: usize) -> String {
+    const PLAIN: &str = "{sheet_seq}";
+    const PADDED: &str = "{sheet_seq:02d}";
+    let expand = |plain: &str, padded: &str| {
+        template
+            .replace(PADDED, padded)
+            .replace(PLAIN, plain)
+            .chars()
+            .map(|c| match c {
+                '\\' | '/' | '?' | '*' | ':' | '[' | ']' | '\u{fffe}' | '\u{ffff}' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            })
+            .collect::<String>()
     };
-    let invalid = || AuditFailure::new(BOOK, format!("invalid sheet template {template}"));
-    let (spec, suffix) = tail.split_once('}').ok_or_else(invalid)?;
-    let width = match spec {
-        "" | ":d" => 0,
-        _ => spec
-            .strip_prefix(":0")
-            .and_then(|v| v.trim_end_matches('d').parse::<usize>().ok())
-            .filter(|w| *w <= 31)
-            .ok_or_else(invalid)?,
+    let plain = seq.to_string();
+    let padded = format!("{seq:02}");
+    if template.contains(PLAIN) || template.contains(PADDED) {
+        let expanded = expand(&plain, &padded);
+        let name = expanded.trim().trim_matches('\'');
+        if !name.is_empty() && name.encode_utf16().count() <= 31 {
+            return name.to_owned();
+        }
+    }
+    let base = expand("", "");
+    let base = base.trim_matches([' ', '\'', '_']);
+    let base = if base.is_empty() { "Sheet" } else { base };
+    let suffix = if template.contains(PLAIN) {
+        plain
+    } else {
+        padded
     };
-    Ok(format!("{prefix}{seq:0width$}{suffix}"))
+    let mut units = 1 + suffix.len();
+    let prefix: String = base
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 31
+        })
+        .collect();
+    format!("{prefix}_{suffix}")
 }
 
 // Guard resolve_slot's u32 multiplication and addition for the occupied part
@@ -440,7 +468,7 @@ pub fn audit_xlsx_bytes(
     let rels = Relationships::load(&mut zip, BOOK)?;
     let mut names = HashSet::new();
     for (index, tab) in tabs.enumerate() {
-        let expected = sheet_name(&rule.sheet_name_template, index + 1)?;
+        let expected = sheet_name(&rule.sheet_name_template, index + 1);
         let name = tab.attribute("name").unwrap_or_default();
         if name.is_empty() || name != expected || !names.insert(name) {
             return Err(AuditFailure::new(
