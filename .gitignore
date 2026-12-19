@@ -1,5 +1,6 @@
 /target/
 /target-*/
+/Microsoft/
 /.worktrees/
 /.orchestrator/inbox/
 /.orchestrator/running/
@@ -9,6 +10,7 @@
 /.orchestrator/keep-host-awake.*
 /.orchestrator/activate-keep-awake.ps1
 /.orchestrator/run-*.ps1
+/.orchestrator/*-prompt.md
 /.agent_task.md
 Cargo.lock
 *.pdb
