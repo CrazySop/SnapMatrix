@@ -1,4 +1,5 @@
 //! SpreadsheetML writer. Coordinates are zero based and cell_span is (rows, columns).
+mod precheck;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -10,7 +11,10 @@ use snap_types::{
 use crate::ooxml::{
     child, declare, insert, parse, raw, rels_path, with_children, Relationships, SHEET as S,
 };
-use crate::package::{append, error, xml, Format, Package, Shot, DRAW, REL};
+use crate::package::{append, error, xml, Package, Shot, DRAW, REL};
+
+use crate::{InsertLocation, OfficeTarget};
+use precheck::SheetCheck;
 
 const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
 const BOOK: &str = "xl/workbook.xml";
@@ -34,9 +38,25 @@ pub fn compute_excel_aspect_fill_rect(
     img_w: u32,
     img_h: u32,
 ) -> Result<(u32, u32, u32, u32), SnapError> {
-    // Cross-products of a u16 cell span in EMUs and a u32 pixel size can exceed u64.
-    let full_w = u128::from(cell_span.1) * 609_600;
-    let full_h = u128::from(cell_span.0) * 190_500;
+    aspect_fill_rect(
+        (
+            u64::from(cell_span.1) * 609_600,
+            u64::from(cell_span.0) * 190_500,
+        ),
+        inner_margin_px,
+        img_w,
+        img_h,
+    )
+}
+
+fn aspect_fill_rect(
+    size: (u64, u64),
+    inner_margin_px: u8,
+    img_w: u32,
+    img_h: u32,
+) -> Result<(u32, u32, u32, u32), SnapError> {
+    // Cross-products of a cell span in EMUs and a u32 pixel size can exceed u64.
+    let (full_w, full_h) = (u128::from(size.0), u128::from(size.1));
     let pad = u128::from(inner_margin_px) * 9_525;
     if full_w <= 2 * pad || full_h <= 2 * pad {
         return Err(error("Excel margins leave no room for the image"));
@@ -118,7 +138,10 @@ pub(crate) fn checked_slot(
     rule: &ExcelLayoutRule,
     index: u32,
 ) -> Result<(u32, CellCoord), SnapError> {
-    let quota = rule.max_images_per_sheet.max(1);
+    let quota = rule.max_images_per_sheet;
+    if quota == 0 {
+        return Err(error("Excel sheet capacity must be positive"));
+    }
     let local = index % quota;
     let (row_count, col_count, rs, cs) = match rule.step_policy {
         ExcelStepPolicy::Down { row_step } => (local, 0, row_step, 1),
@@ -128,14 +151,20 @@ pub(crate) fn checked_slot(
             row_step,
             col_step,
         } => {
-            let cols = grid_cols.max(1);
+            if grid_cols == 0 {
+                return Err(error("Excel grid columns must be positive"));
+            }
+            let cols = grid_cols;
             (local / cols, local % cols, row_step, col_step)
         }
     };
+    if rs == 0 || cs == 0 {
+        return Err(error("Excel step must be positive"));
+    }
     let (rows, cols) = rule.cell_span;
     let fits = |start: u32, count: u32, step: u32, span: u16, limit: u32| {
         span > 0
-            && u64::from(start) + u64::from(count) * u64::from(step.max(1)) + u64::from(span)
+            && u64::from(start) + u64::from(count) * u64::from(step) + u64::from(span)
                 <= u64::from(limit)
     };
     if index == u32::MAX
@@ -151,12 +180,16 @@ pub(crate) fn companions(
     rule: &ExcelLayoutRule,
     coord: CellCoord,
     shot: &Shot,
+    strict: bool,
 ) -> Result<Vec<(CellCoord, String)>, SnapError> {
     let mut cells = Vec::new();
     for write in &rule.companion_writes {
         let row = i64::from(coord.row) + i64::from(write.row_offset);
         let col = i64::from(coord.col) + i64::from(write.col_offset);
         if row < 0 || col < 0 {
+            if strict {
+                return Err(error("Companion cell outside Excel worksheet"));
+            }
             continue;
         }
         if row >= i64::from(ROWS) || col >= i64::from(COLS) {
@@ -181,6 +214,7 @@ fn anchor(
     drawing: &mut String,
     rule: &ExcelLayoutRule,
     coord: CellCoord,
+    size: (u64, u64),
     id: usize,
     rid: &str,
     shot: &Shot,
@@ -194,13 +228,9 @@ fn anchor(
     let end_row = row + u32::from(rule.cell_span.0);
     let end_col = col + u32::from(rule.cell_span.1);
     let title = xml(&shot.title);
-    let (l, t, r, b) = compute_excel_aspect_fill_rect(
-        rule.cell_span,
-        rule.inner_margin_px,
-        shot.width,
-        shot.height,
-    )?;
-    write!(drawing,r#"<xdr:twoCellAnchor editAs="{mode}"><xdr:from><xdr:col>{col}</xdr:col><xdr:colOff>{pad}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{pad}</xdr:rowOff></xdr:from><xdr:to><xdr:col>{end_col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{end_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{id}" name="Snap {id}" descr="{title}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect l="{l}" t="{t}" r="{r}" b="{b}"/></a:stretch></xdr:blipFill><xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
+    let tag = shot.tag();
+    let (l, t, r, b) = aspect_fill_rect(size, rule.inner_margin_px, shot.width, shot.height)?;
+    write!(drawing,r#"<xdr:twoCellAnchor editAs="{mode}"><xdr:from><xdr:col>{col}</xdr:col><xdr:colOff>{pad}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{pad}</xdr:rowOff></xdr:from><xdr:to><xdr:col>{end_col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{end_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{id}" name="Snap {id}" descr="{title}" title="{tag}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect l="{l}" t="{t}" r="{r}" b="{b}"/></a:stretch></xdr:blipFill><xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
     Ok(())
 }
 
@@ -373,9 +403,10 @@ fn render_sheet(
     pkg: &mut Package<'_>,
     rule: &ExcelLayoutRule,
     sheet_path: &str,
-    sheet_index: usize,
+    first: usize,
     shots: &[Shot],
 ) -> Result<(), SnapError> {
+    let sheet_index = (shots[0].logical_slot / rule.max_images_per_sheet) as usize;
     let base = pkg
         .template_xml(sheet_path)?
         .unwrap_or_else(|| format!(r#"<worksheet xmlns="{S}"><sheetData/></worksheet>"#));
@@ -417,10 +448,11 @@ fn render_sheet(
         .unwrap_or(0) as usize;
     let mut anchors = String::new();
     let mut cells = Cells::new();
-    for (slot, shot) in shots.iter().enumerate() {
-        let index = sheet_index * rule.max_images_per_sheet.max(1) as usize + slot;
-        let (_, cell) = checked_slot(rule, index as u32)?;
-        let ordinal = index + 1;
+    let mut check = SheetCheck::new(root, drawing_doc.root_element(), pkg.strict)?;
+    for (offset, shot) in shots.iter().enumerate() {
+        let (_, cell) = checked_slot(rule, shot.logical_slot)?;
+        let size = check.image(cell, rule.cell_span)?;
+        let ordinal = first + offset + 1;
         let media = pkg.media_name(ordinal);
         let target = if drawing_path.rsplit_once('/').map(|p| p.0) == Some("xl/drawings") {
             format!("../media/{media}")
@@ -432,9 +464,9 @@ fn render_sheet(
             .checked_add(ordinal)
             .filter(|n| u32::try_from(*n).is_ok())
             .ok_or_else(|| error("Excel drawing ID exhausted"))?;
-        anchor(&mut anchors, rule, cell, id, &rid, shot)?;
-        for (cell, value) in companions(rule, cell, shot)? {
-            // Later writes win at the same address, as in COM.
+        anchor(&mut anchors, rule, cell, size, id, &rid, shot)?;
+        for (cell, value) in companions(rule, cell, shot, pkg.strict)? {
+            check.companion(cell)?;
             cells.entry(cell.row).or_default().insert(cell.col, value);
         }
     }
@@ -449,19 +481,28 @@ fn render_sheet(
     drawing_rels.write(pkg)
 }
 
-fn render(
+pub(crate) fn render(
     pkg: &mut Package<'_>,
     rule: &ExcelLayoutRule,
     shots: &[Shot],
+    current: usize,
 ) -> Result<ExcelInsertReport, SnapError> {
     let total_images = u32::try_from(shots.len()).map_err(error)?;
-    let quota = rule.max_images_per_sheet.max(1);
-    let (last_sheet, coord) = checked_slot(rule, total_images - 1)?;
+    let quota = rule.max_images_per_sheet;
+    let index = shots[current].logical_slot;
+    let (last_sheet, coord) = checked_slot(rule, index)?;
     let base = pkg
         .template_xml(BOOK)?
         .unwrap_or_else(|| format!(r#"<workbook xmlns="{S}"><sheets/></workbook>"#));
     let base = declare(base, &[("", S), ("r", REL)])?;
     let book = parse(&base, S, "workbook")?;
+    if book
+        .root_element()
+        .children()
+        .any(|n| n.has_tag_name((S, "workbookProtection")))
+    {
+        return Err(error("Protected Excel workbook"));
+    }
     let sheets = child(book.root_element(), "sheets")?;
     let mut rels = Relationships::load(pkg, BOOK)?;
     if !pkg.adopted() {
@@ -485,15 +526,16 @@ fn render(
         let rid = tab
             .attribute((REL, "id"))
             .ok_or_else(|| error("Missing sheet relationship"))?;
-        if tabs.insert(name.to_lowercase(), rid).is_some() {
+        if tabs.insert(name.to_lowercase(), (rid, name)).is_some() {
             return Err(error("Duplicate template sheet name"));
         }
     }
     let mut added = String::new();
-    for (idx, chunk) in shots.chunks(quota as usize).enumerate() {
-        let n = idx + 1;
+    let mut first = 0;
+    for chunk in shots.chunk_by(|a, b| a.logical_slot / quota == b.logical_slot / quota) {
+        let n = (chunk[0].logical_slot / quota) as usize + 1;
         let name = sheet_name(rule, n as u32);
-        let path = if let Some(rid) = tabs.get(&name.to_lowercase()) {
+        let path = if let Some((rid, _)) = tabs.get(&name.to_lowercase()) {
             let path = rels.target(rid, "worksheet")?;
             if !pkg.contains(&path) {
                 return Err(error("Missing template worksheet"));
@@ -513,15 +555,20 @@ fn render(
             .unwrap();
             path
         };
-        render_sheet(pkg, rule, &path, idx, chunk)?;
+        render_sheet(pkg, rule, &path, first, chunk)?;
+        first += chunk.len();
     }
     pkg.xml(BOOK, &insert(sheets, &added, &[]))?;
     rels.write(pkg)?;
+    let requested = sheet_name(rule, last_sheet + 1);
+    let actual = tabs
+        .get(&requested.to_lowercase())
+        .map_or(requested, |(_, name)| name.to_string());
     Ok(ExcelInsertReport {
         total_images,
         sheet_1based: last_sheet + 1,
-        sheet_name: sheet_name(rule, last_sheet + 1),
-        slot_in_sheet_1based: (total_images - 1) % quota + 1,
+        sheet_name: actual,
+        slot_in_sheet_1based: index % quota + 1,
         coord,
     })
 }
@@ -532,11 +579,15 @@ pub fn append_image_to_xlsx(
     meta: &CapturedFrameMeta,
     seq: u32,
 ) -> Result<ExcelInsertReport, SnapError> {
-    append(
-        &rule.xlsx_path,
-        Format::Excel,
-        png_bytes,
+    match append(
+        OfficeTarget::Excel(rule),
+        None,
+        Some(png_bytes),
         Shot::new(meta, seq),
-        |pkg, shots| render(pkg, rule, shots),
-    )
+    )?
+    .location
+    {
+        InsertLocation::Excel(r) => Ok(r),
+        _ => unreachable!(),
+    }
 }

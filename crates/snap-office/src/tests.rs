@@ -3,6 +3,7 @@ use snap_types::{
     ExcelStepPolicy, OfficeRoutePolicy, PageOrientation,
 };
 use std::path::Path;
+mod phase2;
 const PNG: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 16, 0, 0, 0, 9, 8, 2, 0,
     0, 0, 180, 72, 59, 101, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 208, 45, 222, 66, 18, 98,
