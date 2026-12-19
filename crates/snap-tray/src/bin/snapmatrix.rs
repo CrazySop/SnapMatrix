@@ -1,9 +1,11 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use std::collections::HashMap;
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serializer;
@@ -14,28 +16,41 @@ use snap_office::{
 };
 use snap_tray::{
     default_industrial_config, execute_capture_shot_with_options, format_pill_badge,
-    plan_preview::planned_shots, render_offline_studio_html, CursorController, OutputProfile,
-    SnapMatrixConfig,
+    plan_preview::planned_shots, render_offline_studio_html, resolve_default_paths,
+    CursorController, OutputProfile, SnapMatrixConfig,
 };
 
 const USAGE: &str = "\
+snapmatrix [--gui-daemon]
+snapmatrix --open-studio [--config <path>] [--cursor <cursor.json>]
 snapmatrix init-config <path>
-snapmatrix daemon --config <path> [--cursor <cursor.json>] [--max-events <N>]
-snapmatrix studio --config <path> [--cursor <cursor.json>] [--port <0|u16>] [--no-open]
+snapmatrix daemon [--config <path>] [--cursor <cursor.json>] [--max-events <N>]
+snapmatrix studio [--config <path>] [--cursor <cursor.json>] [--port <0|u16>] [--no-open]
 snapmatrix capture --config <path> [--profile <id>] [--cursor <cursor.json>] [--rect x,y,w,h | --synthetic WxH] [--title <win_title>] [--no-clipboard] [--interactive]
 snapmatrix batch-capture --config <path> [--profile <id>] [--cursor <cursor.json>] --shots <N> [--synthetic WxH] [--title <win_title>] [--no-clipboard]
   Region profiles default to the primary monitor. Repeat uses the last saved rectangle when available.
   Daemon counts hotkey, pill and menu commands. Use --max-events 0 for an initialization check.
-snapmatrix status --config <path> [--cursor <cursor.json>]
+snapmatrix status [--config <path>] [--cursor <cursor.json>]
 snapmatrix preview-plan --config <path> [--profile <id>] [--shots <N>] [--cursor <cursor.json>]
 snapmatrix cursor <skip-word|next-page|skip-excel|next-sheet|reset> --cursor <cursor.json> --config <path>
 snapmatrix export-studio --config <path> --out <studio.html> [--cursor <cursor.json>]";
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if env::args_os().len() > 1 {
+        snap_tray::daemon_win32::attach_parent_console();
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("snapmatrix: {err}");
+            #[cfg(windows)]
+            if matches!(
+                env::args().nth(1).as_deref(),
+                None | Some("--gui-daemon" | "--open-studio")
+            ) {
+                snap_tray::daemon_win32::show_error(&format!("无法启动 SnapMatrix。\n\n{err}"));
+            }
             ExitCode::FAILURE
         }
     }
@@ -191,7 +206,18 @@ fn run_capture(
 
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
-    let command = args.next().unwrap_or_default();
+    let command = args.next().unwrap_or_else(|| "--gui-daemon".into());
+    if command == "--gui-daemon" {
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let (config, cursor) = resolve_default_paths()?;
+        return Ok(snap_tray::daemon_win32::run_daemon(
+            &config,
+            Some(&cursor),
+            None,
+        )?);
+    }
     if matches!(command.as_str(), "-h" | "--help") {
         println!("{USAGE}");
         return Ok(());
@@ -230,8 +256,22 @@ fn run() -> Result<(), Box<dyn Error>> {
             return Err("duplicate option".into());
         }
     }
-    let path = flags.remove("--config").ok_or(USAGE)?;
-    let cursor_path = flags.remove("--cursor");
+    let path = flags.remove("--config").map(PathBuf::from);
+    let mut cursor_path = flags.remove("--cursor").map(PathBuf::from);
+    if command == "--open-studio" && flags.is_empty() {
+        return Ok(snap_tray::studio_server::open_studio(path, cursor_path)?);
+    }
+    let path = match path {
+        Some(path) => path,
+        None if matches!(command.as_str(), "daemon" | "studio" | "status") => {
+            let (path, cursor) = resolve_default_paths()?;
+            if cursor_path.is_none() && (command != "status" || cursor.is_file()) {
+                cursor_path = Some(cursor);
+            }
+            path
+        }
+        None => return Err(USAGE.into()),
+    };
     let mut shots = 12;
     let mut profile_id = None;
     let mut output = None;
@@ -246,12 +286,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             if !flags.is_empty() {
                 return Err(USAGE.into());
             }
-            snap_tray::studio_server::run_studio(
-                Path::new(&path),
-                cursor_path.as_deref().map(Path::new),
-                port,
-                no_open,
-            )?;
+            snap_tray::studio_server::run_studio(&path, cursor_path.as_deref(), port, no_open)?;
             return Ok(());
         }
         "daemon" => {
@@ -262,18 +297,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             if !flags.is_empty() {
                 return Err(USAGE.into());
             }
-            snap_tray::daemon_win32::run_daemon(
-                Path::new(&path),
-                cursor_path.as_deref().map(Path::new),
-                limit,
-            )?;
+            snap_tray::daemon_win32::run_daemon(&path, cursor_path.as_deref(), limit)?;
             return Ok(());
         }
         "capture" | "batch-capture" => {
-            let config = SnapMatrixConfig::load(Path::new(&path))?;
+            let config = SnapMatrixConfig::load(&path)?;
             return run_capture(
                 &config,
-                cursor_path.as_deref().map(Path::new),
+                cursor_path.as_deref(),
                 command == "batch-capture",
                 flags,
             );
@@ -293,11 +324,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     }
 
-    let config = SnapMatrixConfig::load(Path::new(&path))?;
+    let config = SnapMatrixConfig::load(&path)?;
     let profile = config.profile(profile_id.as_deref().unwrap_or(&config.active_profile_id))?;
     let seq_start = profile.file_sink.as_ref().map_or(1, |rule| rule.seq_start);
     let mut cursor = match cursor_path.as_deref() {
-        Some(file) => match CursorController::load(Path::new(file)) {
+        Some(file) => match CursorController::load(file) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && action.is_some() => {
                 CursorController::new(seq_start)
             }
@@ -318,7 +349,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let layout = config.session_layout()?;
     if let Some(action) = action {
         cursor.apply_action(&action, &layout)?;
-        cursor.save(Path::new(cursor_path.as_deref().ok_or(USAGE)?))?;
+        cursor.save(cursor_path.as_deref().ok_or(USAGE)?)?;
     }
     let snapshot = cursor.snapshot_for_profile(&layout);
     if let Some(file) = output {

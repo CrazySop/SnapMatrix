@@ -75,24 +75,33 @@ pub fn run_daemon(_: &Path, _: Option<&Path>, _: Option<u32>) -> io::Result<()> 
 }
 
 #[cfg(windows)]
-pub use native::run_daemon;
+pub use native::{activate_studio, attach_parent_console, run_daemon, show_error, AppIcon};
 
 #[cfg(windows)]
 mod native {
     use std::mem::size_of;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::ptr::{null, null_mut};
+    use std::time::Duration;
 
     use windows_sys::core::w;
-    use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
+        POINT, RECT, WPARAM,
+    };
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateRoundRectRgn, DeleteObject, DrawTextW, Ellipse, EndPaint,
-        FillRect, GetStockObject, InvalidateRect, SelectObject, SetBkMode, SetDCBrushColor,
-        SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DC_BRUSH, DEFAULT_CHARSET, DT_CENTER,
-        DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, NULL_PEN, PAINTSTRUCT,
-        TRANSPARENT,
+        BeginPaint, CreateBitmap, CreateFontW, CreateRoundRectRgn, DeleteObject, DrawTextW,
+        Ellipse, EndPaint, FillRect, GetStockObject, InvalidateRect, SelectObject, SetBkMode,
+        SetDCBrushColor, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DC_BRUSH, DEFAULT_CHARSET,
+        DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, NULL_PEN,
+        PAINTSTRUCT, TRANSPARENT,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::HiDpi::{
         SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -104,17 +113,18 @@ mod native {
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-        GetWindowTextW, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW,
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW,
+        LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, RegisterClassW,
         RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
         SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
-        UnregisterClassW, GWLP_USERDATA, IDC_ARROW, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR,
-        MF_STRING, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-        SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-        WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP,
+        UnregisterClassW, GWLP_USERDATA, HICON, ICONINFO, IDC_ARROW, IMAGE_ICON, MB_ICONERROR,
+        MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SPI_GETWORKAREA,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_ERASEBKGND, WM_HOTKEY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
+        WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use super::{
@@ -134,6 +144,145 @@ mod native {
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
+    }
+
+    pub fn attach_parent_console() {
+        unsafe {
+            // AttachConsole can replace both handles. Never disturb a pipe, even
+            // if only one stream was redirected by the caller.
+            if [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].into_iter().all(|id| {
+                let handle = GetStdHandle(id);
+                handle.is_null() || handle == INVALID_HANDLE_VALUE
+            }) {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+
+    pub fn show_error(message: &str) {
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(message).as_ptr(),
+                w!("SnapMatrix"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+
+    pub fn activate_studio() -> io::Result<bool> {
+        unsafe {
+            let hwnd = FindWindowW(w!("SnapMatrix.CursorPill"), null());
+            if hwnd.is_null() {
+                return Ok(false);
+            }
+            if PostMessageW(hwnd, COMMAND, STUDIO, 0) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(true)
+    }
+
+    fn claim_instance() -> io::Result<Option<OwnedHandle>> {
+        let mutex = unsafe { CreateMutexW(null(), 0, w!("Local\\SnapMatrix.Daemon.v1")) };
+        let status = unsafe { GetLastError() };
+        if mutex.is_null() {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let guard = unsafe { OwnedHandle::from_raw_handle(mutex) };
+        if status != ERROR_ALREADY_EXISTS {
+            return Ok(Some(guard));
+        }
+        // A second double-click can arrive before the first CreateWindowExW.
+        for _ in 0..80 {
+            if activate_studio()? {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(io::Error::other(
+            "已运行的 SnapMatrix 暂时无法响应，请稍后重试。",
+        ))
+    }
+
+    pub struct AppIcon {
+        handle: HICON,
+        shared: bool,
+    }
+
+    impl AppIcon {
+        pub fn load(small: bool) -> io::Result<Self> {
+            unsafe {
+                let instance = GetModuleHandleW(null());
+                let size = if small {
+                    GetSystemMetrics(SM_CXSMICON)
+                } else {
+                    32
+                };
+                let resource = std::ptr::without_provenance(1);
+                let handle = if small {
+                    LoadImageW(instance, resource, IMAGE_ICON, size, size, 0)
+                } else {
+                    LoadIconW(instance, resource)
+                };
+                if !handle.is_null() {
+                    return Ok(Self {
+                        handle,
+                        shared: !small,
+                    });
+                }
+                // No Windows SDK at build time. CreateIconIndirect copies both
+                // bitmaps. HICON uses premultiplied BGRA, unlike the ICO file.
+                let size = if small { 16 } else { 32 };
+                let mut pixels = crate::icon::pixels(size);
+                for px in pixels.chunks_exact_mut(4) {
+                    let alpha = u16::from(px[3]);
+                    for c in &mut px[..3] {
+                        *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+                    }
+                }
+                let n = size as i32;
+                let color = CreateBitmap(n, n, 1, 32, pixels.as_ptr().cast());
+                if color.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let mask = CreateBitmap(n, n, 1, 1, null());
+                let handle = if mask.is_null() {
+                    null_mut()
+                } else {
+                    CreateIconIndirect(&ICONINFO {
+                        fIcon: 1,
+                        hbmMask: mask,
+                        hbmColor: color,
+                        ..Default::default()
+                    })
+                };
+                let error = io::Error::last_os_error();
+                DeleteObject(color);
+                DeleteObject(mask);
+                if handle.is_null() {
+                    return Err(error);
+                }
+                Ok(Self {
+                    handle,
+                    shared: false,
+                })
+            }
+        }
+
+        pub fn handle(&self) -> HICON {
+            self.handle
+        }
+    }
+
+    impl Drop for AppIcon {
+        fn drop(&mut self) {
+            if !self.shared {
+                unsafe {
+                    DestroyIcon(self.handle);
+                }
+            }
+        }
     }
 
     fn paint(hwnd: HWND) {
@@ -298,6 +447,8 @@ mod native {
         instance: HINSTANCE,
         previous_dpi: DPI_AWARENESS_CONTEXT,
         icon: NOTIFYICONDATAW,
+        _class_icon: AppIcon,
+        _tray_icon: AppIcon,
         registered: Vec<i32>,
         visible: bool,
     }
@@ -322,9 +473,12 @@ mod native {
         fn new() -> io::Result<Self> {
             unsafe {
                 let instance = GetModuleHandleW(null());
+                let class_icon = AppIcon::load(false)?;
+                let tray_icon = AppIcon::load(true)?;
                 let class = WNDCLASSW {
                     lpfnWndProc: Some(window_proc),
                     hInstance: instance,
+                    hIcon: class_icon.handle(),
                     hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                     lpszClassName: w!("SnapMatrix.CursorPill"),
                     ..Default::default()
@@ -336,6 +490,8 @@ mod native {
                     hwnd: null_mut(),
                     instance,
                     icon: NOTIFYICONDATAW::default(),
+                    _class_icon: class_icon,
+                    _tray_icon: tray_icon,
                     previous_dpi: SetThreadDpiAwarenessContext(
                         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
                     ),
@@ -383,7 +539,7 @@ mod native {
                     uID: 1,
                     uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
                     uCallbackMessage: TRAY,
-                    hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+                    hIcon: tray._tray_icon.handle(),
                     szTip: tip,
                     ..Default::default()
                 };
@@ -568,6 +724,15 @@ mod native {
         cursor: Option<&Path>,
         max_events: Option<u32>,
     ) -> io::Result<()> {
+        // Keep the handle alive until after the window and hotkeys are gone.
+        let _instance = if max_events == Some(0) {
+            None
+        } else {
+            let Some(guard) = claim_instance()? else {
+                return Ok(());
+            };
+            Some(guard)
+        };
         let shared = Session::load(path, cursor)?;
         let lock = || {
             shared

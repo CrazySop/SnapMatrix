@@ -397,6 +397,27 @@ pub(crate) fn open_browser(url: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Explorer entry points edit the resident session whenever one is available.
+pub fn open_studio(config: Option<PathBuf>, cursor: Option<PathBuf>) -> io::Result<()> {
+    #[cfg(windows)]
+    if crate::daemon_win32::activate_studio()? {
+        return Ok(());
+    }
+    let (path, default_cursor) = match config {
+        Some(path) => {
+            let cursor = path.with_file_name("cursor.json");
+            (path, cursor)
+        }
+        None => crate::resolve_default_paths()?,
+    };
+    run_studio(
+        &path,
+        Some(cursor.as_deref().unwrap_or(&default_cursor)),
+        0,
+        false,
+    )
+}
+
 pub fn run_studio(path: &Path, cursor: Option<&Path>, port: u16, no_open: bool) -> io::Result<()> {
     let server = StudioServer::bind(path, cursor, port)?;
     let url = server.url()?;

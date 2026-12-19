@@ -14,6 +14,71 @@ use snap_types::{
 
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Resolve paths relative to the application, never the shortcut's working directory.
+pub fn resolve_default_paths() -> io::Result<(PathBuf, PathBuf)> {
+    let exe = std::env::current_exe()?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("missing executable directory"))?;
+    let folder = |name| {
+        std::env::var_os(name)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    resolve_paths_in(dir, folder("LOCALAPPDATA"), folder("USERPROFILE"))
+}
+
+fn resolve_paths_in(
+    exe_dir: &Path,
+    local: Option<PathBuf>,
+    user: Option<PathBuf>,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let portable = exe_dir.join("config.json").is_file() || exe_dir.join("portable.flag").is_file();
+    let dir = if portable {
+        exe_dir.to_owned()
+    } else {
+        local.map_or_else(|| exe_dir.to_owned(), |p| p.join("SnapMatrix"))
+    };
+    fs::create_dir_all(&dir)?;
+    let config = dir.join("config.json");
+    if !config.try_exists()? {
+        let captures = match user {
+            Some(home) if !portable => home.join("Pictures").join("SnapMatrix"),
+            _ => dir.join("Captures"),
+        };
+        default_industrial_config(&captures).save(&config)?;
+    }
+    Ok((config, dir.join("cursor.json")))
+}
+
+#[test]
+fn bootstrap_falls_back_to_the_executable_and_preserves_existing_settings() {
+    let dir = std::env::temp_dir().join(format!("snapmatrix-paths-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let (config, cursor) = resolve_paths_in(&dir, None, None).unwrap();
+    assert_eq!(cursor, dir.join("cursor.json"));
+    assert_eq!(config, dir.join("config.json"));
+    let mut saved = default_industrial_config(&dir.join("Captures"));
+    assert_eq!(SnapMatrixConfig::load(&config).unwrap(), saved);
+    saved.show_cursor_pill = false;
+    saved.save(&config).unwrap();
+    // A sibling config alone selects portable mode, even if AppData exists.
+    let local = dir.join("Local");
+    let (path, _) = resolve_paths_in(&dir, Some(local.clone()), Some(dir.clone())).unwrap();
+    assert_eq!(SnapMatrixConfig::load(&path).unwrap(), saved);
+    assert!(!local.exists());
+    fs::remove_file(config).unwrap();
+    let (path, _) = resolve_paths_in(&dir, Some(local.clone()), None).unwrap();
+    assert_eq!(
+        SnapMatrixConfig::load(&path).unwrap(),
+        default_industrial_config(&local.join("SnapMatrix/Captures"))
+    );
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(local.join("SnapMatrix")).unwrap();
+    fs::remove_dir(local).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageOptimizationDto {
     #[serde(default = "enabled")]
