@@ -6,3 +6,8 @@ license.workspace = true
 
 [dependencies]
 snap-types = { path = "../snap-types" }
+crc32fast = "1"
+regex-lite = "0.1"
+serde_json = "1"
+tempfile = { version = "3", default-features = false }
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
