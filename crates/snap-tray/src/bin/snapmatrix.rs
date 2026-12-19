@@ -13,16 +13,19 @@ use snap_office::{
     OfficeRoute,
 };
 use snap_tray::{
-    default_industrial_config, execute_capture_shot, format_pill_badge,
+    default_industrial_config, execute_capture_shot_with_options, format_pill_badge,
     plan_preview::planned_shots, render_offline_studio_html, CursorController, OutputProfile,
     SnapMatrixConfig,
 };
 
 const USAGE: &str = "\
 snapmatrix init-config <path>
-snapmatrix capture --config <path> [--profile <id>] [--cursor <cursor.json>] [--rect x,y,w,h | --synthetic WxH] [--title <win_title>] [--no-clipboard]
+snapmatrix daemon --config <path> [--cursor <cursor.json>] [--max-events <N>]
+snapmatrix studio --config <path> [--cursor <cursor.json>] [--port <0|u16>] [--no-open]
+snapmatrix capture --config <path> [--profile <id>] [--cursor <cursor.json>] [--rect x,y,w,h | --synthetic WxH] [--title <win_title>] [--no-clipboard] [--interactive]
 snapmatrix batch-capture --config <path> [--profile <id>] [--cursor <cursor.json>] --shots <N> [--synthetic WxH] [--title <win_title>] [--no-clipboard]
-  Region profiles use the primary monitor when no rectangle or synthetic size is supplied.
+  Region profiles default to the primary monitor. Repeat uses the last saved rectangle when available.
+  Daemon counts hotkey, pill and menu commands. Use --max-events 0 for an initialization check.
 snapmatrix status --config <path> [--cursor <cursor.json>]
 snapmatrix preview-plan --config <path> [--profile <id>] [--shots <N>] [--cursor <cursor.json>]
 snapmatrix cursor <skip-word|next-page|skip-excel|next-sheet|reset> --cursor <cursor.json> --config <path>
@@ -36,27 +39,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-// The desktop session has independent Word and Excel controls even when F1
-// is active. Only borrow a layout from another profile if it is unambiguous.
-fn session_layout(
-    config: &SnapMatrixConfig,
-    mut active: OutputProfile,
-) -> Result<OutputProfile, String> {
-    let mut words = config.profiles.iter().filter_map(|p| p.word_sink.as_ref());
-    if active.word_sink.is_none() {
-        if let (Some(word), None) = (words.next(), words.next()) {
-            active.word_sink = Some(word.clone().into());
-        }
-    }
-    let mut sheets = config.profiles.iter().filter_map(|p| p.excel_sink.as_ref());
-    if active.excel_sink.is_none() {
-        if let (Some(excel), None) = (sheets.next(), sheets.next()) {
-            active.excel_sink = Some(excel.clone().try_into()?);
-        }
-    }
-    Ok(active)
 }
 
 fn parse_rect(value: &str) -> Result<ScreenRect, Box<dyn Error>> {
@@ -121,6 +103,7 @@ fn run_capture(
     let profile = config.profile(profile_id.as_deref().unwrap_or(&config.active_profile_id))?;
     let title = flags.remove("--title").unwrap_or_default();
     let allow_clipboard = flags.remove("--no-clipboard").is_none();
+    let interactive_ui = !batch && flags.remove("--interactive").is_some();
     let synthetic = flags
         .remove("--synthetic")
         .as_deref()
@@ -148,20 +131,23 @@ fn run_capture(
     let mut cursor = capture_cursor(&profile, cursor_path)?;
     for i in 1..=shots {
         let before = cursor;
-        let result = execute_capture_shot(
+        let result = execute_capture_shot_with_options(
             &profile,
             &mut cursor,
             rect,
             synthetic,
             &title,
             allow_clipboard,
+            config.image_optimization.into(),
+            interactive_ui,
         );
         // Checkpoint each shot, including already committed sinks on a partial failure.
         if let Some(path) = cursor_path.filter(|_| cursor != before) {
             cursor.save(path)?;
         }
         let shot = result.map_err(|e| {
-            if cursor == before {
+            if (cursor.next_seq, cursor.word_index, cursor.excel_index)
+                == (before.next_seq, before.word_index, before.excel_index) {
                 format!("shot {i}/{shots}: {e}")
             } else {
                 format!("shot {i}/{shots} partially written (next_seq={} word_index={} excel_index={}): {e}",
@@ -232,7 +218,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let mut flags = HashMap::new();
     while let Some(flag) = args.next() {
-        let value = if flag == "--no-clipboard" {
+        let value = if matches!(
+            flag.as_str(),
+            "--no-clipboard" | "--interactive" | "--no-open"
+        ) {
             String::new()
         } else {
             args.next().filter(|s| !s.starts_with("--")).ok_or(USAGE)?
@@ -247,6 +236,39 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut profile_id = None;
     let mut output = None;
     match command.as_str() {
+        "studio" => {
+            let port = flags
+                .remove("--port")
+                .map(|s| s.parse::<u16>())
+                .transpose()?
+                .unwrap_or(0);
+            let no_open = flags.remove("--no-open").is_some();
+            if !flags.is_empty() {
+                return Err(USAGE.into());
+            }
+            snap_tray::studio_server::run_studio(
+                Path::new(&path),
+                cursor_path.as_deref().map(Path::new),
+                port,
+                no_open,
+            )?;
+            return Ok(());
+        }
+        "daemon" => {
+            let limit = flags
+                .remove("--max-events")
+                .map(|s| s.parse::<u32>())
+                .transpose()?;
+            if !flags.is_empty() {
+                return Err(USAGE.into());
+            }
+            snap_tray::daemon_win32::run_daemon(
+                Path::new(&path),
+                cursor_path.as_deref().map(Path::new),
+                limit,
+            )?;
+            return Ok(());
+        }
         "capture" | "batch-capture" => {
             let config = SnapMatrixConfig::load(Path::new(&path))?;
             return run_capture(
@@ -293,28 +315,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let layout = session_layout(&config, profile)?;
+    let layout = config.session_layout()?;
     if let Some(action) = action {
-        match action.as_str() {
-            "skip-word" => cursor.skip_word_slot(),
-            "next-page" => {
-                let word = layout
-                    .word_sink
-                    .as_ref()
-                    .ok_or("select a profile with a Word layout")?;
-                cursor.force_next_word_page(word.slots_per_page());
-            }
-            "skip-excel" => cursor.skip_excel_cell(),
-            "next-sheet" => {
-                let excel = layout
-                    .excel_sink
-                    .as_ref()
-                    .ok_or("select a profile with an Excel layout")?;
-                cursor.force_next_excel_sheet(excel.max_images_per_sheet);
-            }
-            "reset" => cursor.reset_all(seq_start),
-            _ => return Err(USAGE.into()),
-        }
+        cursor.apply_action(&action, &layout)?;
         cursor.save(Path::new(cursor_path.as_deref().ok_or(USAGE)?))?;
     }
     let snapshot = cursor.snapshot_for_profile(&layout);

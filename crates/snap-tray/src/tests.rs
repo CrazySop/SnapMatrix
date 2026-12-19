@@ -84,6 +84,34 @@ fn omitted_ui_flags_default_to_true_and_explicit_false_survives() {
 }
 
 #[test]
+fn previous_config_and_cursor_json_gain_safe_defaults_and_roundtrip_negative_origins() {
+    let mut old = serde_json::to_value(defaults()).unwrap();
+    old.as_object_mut().unwrap().remove("image_optimization");
+    let config: SnapMatrixConfig = serde_json::from_value(old).unwrap();
+    assert_eq!(
+        config.image_optimization,
+        crate::ImageOptimizationDto::default()
+    );
+    assert_eq!(
+        snap_capture::ImageEncodeOptions::from(config.image_optimization),
+        snap_capture::ImageEncodeOptions::default()
+    );
+    let old = serde_json::json!({"next_seq":17,"word_index":5,"excel_index":8});
+    let mut cursor: CursorController = serde_json::from_value(old.clone()).unwrap();
+    assert!(cursor.last_region.is_none());
+    assert_eq!(serde_json::to_value(cursor).unwrap(), old);
+    let rect = snap_capture::ScreenRect::new(-1600, -24, 1200, 800);
+    cursor.last_region = Some(rect.into());
+    let restored: CursorController =
+        serde_json::from_slice(&serde_json::to_vec(&cursor).unwrap()).unwrap();
+    assert_eq!(restored, cursor);
+    assert_eq!(
+        restored.last_region.map(snap_capture::ScreenRect::from),
+        Some(rect)
+    );
+}
+
+#[test]
 fn rejects_duplicate_hotkeys_independent_of_case_spacing_and_modifier_order() {
     let mut config = defaults();
     config.profiles[0].hotkey = " shift + Ctrl + w ".into();
@@ -151,7 +179,8 @@ fn captures_advance_all_positions_skips_only_move_one() {
         CursorController {
             next_seq: 42,
             word_index: 1,
-            excel_index: 1
+            excel_index: 1,
+            last_region: None,
         }
     );
     cursor.skip_word_slot();
@@ -191,6 +220,7 @@ fn badge_shows_one_based_positions_and_omits_disabled_sinks() {
         next_seq: 10,
         word_index: 9,
         excel_index: 9,
+        last_region: None,
     };
     assert_eq!(
         format_pill_badge(&cursor.snapshot_for_profile(&combined())),
@@ -284,6 +314,7 @@ fn preview_honors_independent_offsets_and_filename_widths() {
         next_seq: 27,
         word_index: 6,
         excel_index: 8,
+        last_region: None,
     };
     let rows = simulate_batch_plan(&profile, &cursor, 1);
     let shot = &rows[0];

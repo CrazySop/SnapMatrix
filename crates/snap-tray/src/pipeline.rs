@@ -1,7 +1,7 @@
 //! One acquisition, one ordered sequence and independent Word and Excel positions.
 use std::path::PathBuf;
 
-use snap_capture::{encode_png_bytes, RgbaFrame, ScreenRect};
+use snap_capture::{encode_png_optimized, ImageEncodeOptions, RgbaFrame, ScreenRect};
 use snap_office::{dispatch_office_capture, write_capture, OfficeInsertReport, OfficeTarget};
 use snap_types::{CapturedFrameMeta, CursorSnapshot, OutputProfile, SnapError};
 
@@ -43,19 +43,24 @@ fn desktop_frame(
     mode: snap_types::CaptureMode,
     rect: Option<ScreenRect>,
     title: &mut String,
+    cursor: &mut CursorController,
+    interactive_ui: bool,
 ) -> Result<RgbaFrame, SnapError> {
     use snap_capture::{
-        capture_virtual_rect_win32, enumerate_monitors_win32, get_shadowless_window_rect,
+        capture_virtual_rect_win32, capture_window_win32, enumerate_monitors_win32,
+        overlay::select_region_interactive_win32, pick_window_or_control_at_cursor_win32,
         VirtualDesktopTopology,
     };
     use snap_types::{CaptureMode, MonitorScope};
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetPhysicalCursorPos, GetWindowTextW, WindowFromPhysicalPoint,
+        GetForegroundWindow, GetPhysicalCursorPos, GetWindowTextW,
     };
 
     if let Some(rect) = rect {
-        return capture_virtual_rect_win32(rect);
+        let frame = capture_virtual_rect_win32(rect)?;
+        cursor.last_region = Some(rect.into());
+        return Ok(frame);
     }
     let cursor_position = || {
         let mut pt = POINT::default();
@@ -65,27 +70,40 @@ fn desktop_frame(
         Ok(pt)
     };
     let scope = match mode {
-        CaptureMode::ActiveWindowShadowless | CaptureMode::WindowOrControlPicker => {
-            let hwnd = if mode == CaptureMode::ActiveWindowShadowless {
-                unsafe { GetForegroundWindow() }
-            } else {
-                unsafe { WindowFromPhysicalPoint(cursor_position()?) }
-            };
+        CaptureMode::ActiveWindowShadowless => {
+            let hwnd = unsafe { GetForegroundWindow() };
             if hwnd.is_null() {
                 return Err(SnapError::CaptureFailed("no target window".into()));
             }
-            let bounds = get_shadowless_window_rect(hwnd as u64)?;
             if title.is_empty() {
                 let mut buf = [0u16; 512];
                 // GetWindowTextW writes at most buf.len() UTF-16 units including the NUL.
                 let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
                 *title = String::from_utf16_lossy(&buf[..n as usize]);
             }
+            return capture_window_win32(hwnd as u64);
+        }
+        CaptureMode::WindowOrControlPicker => {
+            let (bounds, _, picked_title) = pick_window_or_control_at_cursor_win32(None)?;
+            if title.is_empty() {
+                *title = picked_title;
+            }
             return capture_virtual_rect_win32(bounds);
         }
         CaptureMode::FullScreen(scope) => scope,
-        // The CLI has no interactive selector or remembered region without --rect.
         CaptureMode::RegionInteractive | CaptureMode::RepeatLastRegion => {
+            if mode == CaptureMode::RepeatLastRegion {
+                if let Some(last) = cursor.last_region {
+                    return capture_virtual_rect_win32(last.into());
+                }
+            }
+            if interactive_ui {
+                let (frame, selected) =
+                    select_region_interactive_win32(cursor.last_region.map(Into::into))?
+                        .ok_or_else(|| SnapError::CaptureFailed("capture cancelled".into()))?;
+                cursor.last_region = Some(selected.into());
+                return Ok(frame);
+            }
             MonitorScope::PrimaryMonitor
         }
     };
@@ -120,6 +138,33 @@ pub fn execute_capture_shot(
     window_title: &str,
     allow_clipboard: bool,
 ) -> Result<ShotExecutionSummary, SnapError> {
+    execute_capture_shot_with_options(
+        profile,
+        cursor,
+        rect,
+        synthetic_size,
+        window_title,
+        allow_clipboard,
+        ImageEncodeOptions::default(),
+        false,
+    )
+}
+
+/// Interactive selection is opt-in for unattended callers. The encoded frame
+/// determines the dimensions for every sink, including the clipboard.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_capture_shot_with_options(
+    profile: &OutputProfile,
+    cursor: &mut CursorController,
+    rect: Option<ScreenRect>,
+    synthetic_size: Option<(u32, u32)>,
+    window_title: &str,
+    allow_clipboard: bool,
+    encode_opts: ImageEncodeOptions,
+    interactive_ui: bool,
+) -> Result<ShotExecutionSummary, SnapError> {
+    #[cfg(not(windows))]
+    let _ = interactive_ui;
     let copy = profile.copy_to_clipboard && allow_clipboard;
     #[cfg(not(windows))]
     if copy {
@@ -150,7 +195,7 @@ pub fn execute_capture_shot(
             use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
             let mut title = window_title.to_owned();
-            let frame = desktop_frame(profile.mode, rect, &mut title)?;
+            let frame = desktop_frame(profile.mode, rect, &mut title, cursor, interactive_ui)?;
             let mut time = SYSTEMTIME::default();
             unsafe { GetLocalTime(&mut time) };
             (
@@ -161,16 +206,17 @@ pub fn execute_capture_shot(
             )
         }
     };
+    let (png, encoded) = encode_png_optimized(&frame, encode_opts)?;
+    drop(frame);
     let meta = CapturedFrameMeta {
-        width_px: frame.width,
-        height_px: frame.height,
-        dpi_x: frame.dpi_x,
-        dpi_y: frame.dpi_y,
+        width_px: encoded.width,
+        height_px: encoded.height,
+        dpi_x: encoded.dpi_x,
+        dpi_y: encoded.dpi_y,
         window_title: title,
         date_ymd,
         timestamp_hms,
     };
-    let png = encode_png_bytes(&frame)?;
     let saved = profile
         .file_sink
         .as_ref()
@@ -186,10 +232,10 @@ pub fn execute_capture_shot(
     }
     #[cfg(windows)]
     if copy {
-        snap_capture::write_clipboard_multi_format(&frame, saved_file.as_deref())?;
+        snap_capture::write_clipboard_multi_format(&encoded, saved_file.as_deref())?;
         cursor.next_seq = next;
     }
-    drop(frame);
+    drop(encoded);
 
     let mut insert = |target, index: &mut u32| {
         let report = dispatch_office_capture(target, &png, &meta, seq, *index)?;
