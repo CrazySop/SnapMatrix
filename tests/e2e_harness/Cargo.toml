@@ -12,3 +12,9 @@ snap-types = { path = "../../crates/snap-types" }
 roxmltree = "0.21"
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 png = "0.18"
+
+[dev-dependencies]
+snap-capture = { path = "../../crates/snap-capture" }
+snap-office = { path = "../../crates/snap-office" }
+snap-tray = { path = "../../crates/snap-tray" }
+tempfile = "3"
