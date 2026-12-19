@@ -572,3 +572,492 @@ fn live_scripts_scope_by_path_and_keep_metadata_as_data() {
     assert!(xs.contains("\"sheet\":\"Audit_02\""));
     assert!(xs.contains("\"row\":7") && xs.contains("\"col\":6"));
 }
+
+#[test]
+fn excel_fill_rect_centers_the_visible_image_without_moving_the_anchor() {
+    let dir = tempdir().unwrap();
+    let r = excel(dir.path());
+    let cases = [
+        (1200, 200, (0, 27193, 2128, 32456)),
+        (200, 1000, (45106, 0, 47234, 5263)),
+        (16, 9, (14894, 0, 17021, 5263)),
+    ];
+    for (i, (w, h, expected)) in cases.into_iter().enumerate() {
+        let mut m = meta();
+        m.width_px = w;
+        m.height_px = h;
+        let rect = compute_excel_aspect_fill_rect(r.cell_span, r.inner_margin_px, w, h).unwrap();
+        assert_eq!(rect, expected);
+        append_image_to_xlsx(&r, PNG, &m, i as u32 + 1).unwrap();
+        let drawing = read(&r.xlsx_path, "xl/drawings/drawing1.xml");
+        let (l, t, right, b) = rect;
+        assert!(drawing.contains(&format!(
+            r#"<a:stretch><a:fillRect l="{l}" t="{t}" r="{right}" b="{b}"/></a:stretch>"#
+        )));
+        // Reconstruct pixel edges from the actual anchor. Each inset is rounded
+        // to the nearest 1/100000, so opposite edges can differ by one unit.
+        let (aw, ah) = (188., 76.);
+        let left = 4. + aw * f64::from(l) / 100_000.;
+        let top = 4. + ah * f64::from(t) / 100_000.;
+        let right = aw * f64::from(right) / 100_000.;
+        let bottom = ah * f64::from(b) / 100_000.;
+        assert!((left - right).abs() <= aw / 100_000.);
+        assert!((top - bottom).abs() <= ah / 100_000.);
+        let ratio = (192. - left - right) / (80. - top - bottom);
+        assert!((ratio * f64::from(h) / f64::from(w) - 1.).abs() <= 0.0025);
+    }
+}
+
+#[test]
+fn excel_rejects_empty_image_or_margins_and_handles_large_dimensions() {
+    for (span, pad, w, h) in [
+        ((0, 2), 0, 1, 1),
+        ((1, 2), 10, 1, 1),
+        ((5, 1), 33, 1, 1),
+        ((1, 1), 0, 0, 1),
+        ((1, 1), 0, 1, 0),
+    ] {
+        assert!(matches!(
+            compute_excel_aspect_fill_rect(span, pad, w, h),
+            Err(snap_types::SnapError::OfficeWriteFailed(_))
+        ));
+    }
+    assert!(compute_excel_aspect_fill_rect((u16::MAX, u16::MAX), 255, u32::MAX, u32::MAX).is_ok());
+    let dir = tempdir().unwrap();
+    let mut r = excel(dir.path());
+    append_image_to_xlsx(&r, PNG, &meta(), 1).unwrap();
+    let original = fs::read(&r.xlsx_path).unwrap();
+    r.inner_margin_px = 40;
+    assert!(append_image_to_xlsx(&r, PNG, &meta(), 2).is_err());
+    assert_eq!(fs::read(&r.xlsx_path).unwrap(), original);
+}
+
+#[test]
+fn live_scripts_support_wps_custom_undo_and_proportional_placement() {
+    let dir = Path::new(".");
+    let ws = build_word_com_script(&word(dir), dir, &meta(), 101, 0);
+    let xs = build_excel_com_script(&excel(dir), dir, &meta(), 102, 0);
+    assert!(ws.contains("'Word.Application', 'Kwps.Application', 'Wps.Application'"));
+    assert!(ws.contains(r#""seq":101"#));
+    assert!(ws.contains("-not $undo.IsRecordingCustomRecord"));
+    assert!(ws.find("StartCustomRecord").unwrap() < ws.find("Tables.Add").unwrap());
+    assert!(ws.find("InsertAfter").unwrap() < ws.find("EndCustomRecord").unwrap());
+    assert!(ws.contains("finally {") && ws.contains("if ($undoStarted)"));
+    assert!(xs.contains("'Excel.Application', 'Ket.Application', 'Et.Application'"));
+    for piece in [
+        r#""seq":102"#,
+        r#""imgW":16"#,
+        r#""imgH":9"#,
+        "$scale = [Math]::Min($availW / [double]$d.imgW, $availH / [double]$d.imgH)",
+        "$picLeft = $area.Left + ($area.Width - $picW) / 2.0",
+        "$picTop = $area.Top + ($area.Height - $picH) / 2.0",
+        "AddPicture($d.png, 0, -1, $picLeft, $picTop, $picW, $picH)",
+        "$pic.LockAspectRatio = -1",
+    ] {
+        assert!(xs.contains(piece), "missing {piece}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn live_worker_reuses_one_shell_and_recovers_from_a_closed_pipe() {
+    use crate::dual_router::worker::execute;
+
+    execute("$global:probe = '日本語'; $localOnly = 1; Write-Output 23").unwrap();
+    let failure = execute("throw $global:probe").unwrap_err();
+    assert!(failure.to_string().contains("日本語"), "{failure}");
+    execute("if ($global:probe -ne '日本語' -or $localOnly) { throw 'scope' }").unwrap();
+    // Parse both scripts in Windows PowerShell, without connecting to any Office instance.
+    let dir = Path::new(".");
+    for code in [
+        build_word_com_script(&word(dir), dir, &meta(), 1, 0),
+        build_excel_com_script(&excel(dir), dir, &meta(), 1, 0),
+    ] {
+        execute(&format!(
+            "[ScriptBlock]::Create('{}')",
+            code.replace('\'', "''")
+        ))
+        .unwrap();
+    }
+    // Exercise the actual placement math and the failure path inside the undo
+    // block with local objects only. Never attach to an existing Office session.
+    let xs = build_excel_com_script(&excel(dir), dir, &meta(), 1, 0);
+    let math = &xs[xs.find("$pad =").unwrap()..xs.find("$pic =").unwrap()];
+    execute(&format!(
+        r#"
+$d = @{{ margin = 4; imgW = 16; imgH = 9 }}
+$area = @{{ Width = 144; Height = 60; Left = 12; Top = 13 }}
+{math}
+if ($picLeft -ne 36 -or $picTop -ne 16 -or $picW -ne 96 -or $picH -ne 54) {{ throw 'placement' }}
+"#
+    ))
+    .unwrap();
+    let ws = build_word_com_script(&word(dir), dir, &meta(), 1, 1);
+    let undo = &ws[ws.find("$undo = $null").unwrap()..];
+    execute(&format!(r#"
+$d = @{{ seq = 23; slot = 1 }}
+$table = $null
+$record = [PSCustomObject]@{{ IsRecordingCustomRecord = $false; Started = ''; Ended = 0 }}
+$record | Add-Member ScriptMethod StartCustomRecord {{ param($label) $this.Started = $label }}
+$record | Add-Member ScriptMethod EndCustomRecord {{ $this.Ended++ }}
+$app = @{{ UndoRecord = $record }}
+try {{ {undo} }} catch {{ if ($_.Exception.Message -notlike 'Missing SnapMatrix page*') {{ throw }} }}
+if ($record.Started -ne 'SnapMatrix #23' -or $record.Ended -ne 1) {{ throw 'undo' }}
+"#)).unwrap();
+    // Only our first, marked child exits. The one retry must reach a new shell.
+    execute("if ($global:probe) { [Environment]::Exit(0) }").unwrap();
+    execute("if ($global:probe) { throw 'failed to restart' }").unwrap();
+}
+
+fn write_template(path: &Path, files: &[(&str, &[u8])]) {
+    let mut zip = ZipWriter::new(File::create(path).unwrap());
+    for &(name, data) in files {
+        zip.start_file(name, zip::write::FileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+fn replace_part(path: &Path, part: &str, content: &[u8]) {
+    let mut src = ZipArchive::new(std::io::Cursor::new(fs::read(path).unwrap())).unwrap();
+    let mut dest = ZipWriter::new(File::create(path).unwrap());
+    for i in 0..src.len() {
+        let entry = src.by_index(i).unwrap();
+        if entry.name() == part {
+            dest.start_file(part, zip::write::FileOptions::default())
+                .unwrap();
+            dest.write_all(content).unwrap();
+        } else {
+            dest.raw_copy_file(entry).unwrap();
+        }
+    }
+    dest.finish().unwrap();
+}
+
+fn check_template_parts(path: &Path, manifest: &str) {
+    use std::collections::BTreeSet;
+    let data: serde_json::Value = serde_json::from_str(&read(path, manifest)).unwrap();
+    let parts = data["parts"].as_object().unwrap();
+    let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    assert_eq!(zip.len(), parts.len() + 1);
+    assert_eq!(zip.len(), zip.file_names().count());
+    for (name, crc) in parts {
+        let mut entry = zip.by_name(name).unwrap();
+        assert_eq!(*crc, entry.crc32());
+        if name.ends_with(".xml") || name.ends_with(".rels") {
+            let mut xml = String::new();
+            entry.read_to_string(&mut xml).unwrap();
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let mut keys = BTreeSet::new();
+            for node in doc.root_element().children().filter(|n| n.is_element()) {
+                let key = match node.tag_name().name() {
+                    "Relationship" => "Id",
+                    "Default" => "Extension",
+                    "Override" => "PartName",
+                    _ => continue,
+                };
+                let value = node.attribute(key).unwrap();
+                assert!(
+                    keys.insert((key, value)),
+                    "duplicate {key}={value} in {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adopts_word_cover_styles_and_header_once_across_two_grid_pages() {
+    let dir = tempdir().unwrap();
+    let rule = word(dir.path());
+    let path = &rule.docx_path;
+    let cover = r#"<w:p><w:pPr><w:pStyle w:val="Cover"/></w:pPr><w:r><w:t>検査報告書 &amp; 証跡</w:t></w:r></w:p>"#;
+    let section = r#"<w:sectPr><w:headerReference w:type="default" r:id="rIdSnap1"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#;
+    let document = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:custom="urn:example"><w:body>{cover}{section}</w:body></w:document>"#
+    );
+    let styles = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Cover"><w:name w:val="Cover heading"/><w:rPr><w:b/></w:rPr></w:style></w:styles>"#;
+    let header = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Audit</w:t></w:r></w:p></w:hdr>"#;
+    let core = r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#;
+    write_template(path, &[
+        ("[Content_Types].xml", br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Default Extension="xml" ContentType="application/xml"/>
+            <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+            <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+            <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+            <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+            <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+        </Types>"#),
+        ("_rels/.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+            <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+        </Relationships>"#),
+        ("word/_rels/document.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+            <Relationship Id="rIdSnap1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+        </Relationships>"#),
+        ("word/document.xml", document.as_bytes()),
+        ("word/styles.xml", styles.as_bytes()),
+        ("word/header1.xml", header.as_bytes()),
+        ("docProps/core.xml", core.as_bytes()),
+    ]);
+    let before = fs::read(path).unwrap();
+    assert_eq!(
+        package::progress(path, package::Format::Word).unwrap(),
+        (0, 0)
+    );
+    assert_eq!(before, fs::read(path).unwrap());
+    for i in 1..=5 {
+        let result = append_image_to_docx(&rule, PNG, &meta(), i).unwrap();
+        assert_eq!(result.page_1based, (i - 1) / 4 + 1);
+        assert_eq!(result.total_images, i);
+    }
+    assert_eq!(
+        package::progress(path, package::Format::Word).unwrap(),
+        (5, 5)
+    );
+    let doc = read(path, "word/document.xml");
+    let page_break = r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#;
+    assert!(doc.contains(&format!("{cover}{page_break}<w:tbl>")));
+    assert_eq!(doc.matches(cover).count(), 1);
+    assert_eq!(doc.matches(page_break).count(), 2);
+    assert_eq!(doc.matches("<w:tbl>").count(), 2);
+    assert_eq!(doc.matches("<w:drawing>").count(), 5);
+    assert!(doc.contains(section) && doc.contains(r#"xmlns:custom="urn:example""#));
+    assert_eq!(read(path, "word/styles.xml"), styles);
+    assert_eq!(read(path, "word/header1.xml"), header);
+    assert_eq!(read(path, "docProps/core.xml"), core);
+    assert!(read(path, "_rels/.rels").contains(r#"Target="docProps/core.xml""#));
+    let rels = read(path, "word/_rels/document.xml.rels");
+    assert!(rels.contains(r#"Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles""#));
+    for i in 1..=5 {
+        let id = if i == 1 {
+            "rIdSnap1_1".to_owned()
+        } else {
+            format!("rIdSnap{i}")
+        };
+        assert!(doc.contains(&format!(r#"r:embed="{id}""#)));
+        assert!(rels.contains(&format!(r#"Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/snap_{i:04}.png""#)));
+    }
+    assert!(read(path, "[Content_Types].xml").contains("/word/header1.xml"));
+    check_template_parts(path, "docProps/snapmatrix_word.json");
+
+    replace_part(
+        path,
+        "word/styles.xml",
+        styles.replace("Cover heading", "Changed").as_bytes(),
+    );
+    let edited = fs::read(path).unwrap();
+    assert!(append_image_to_docx(&rule, PNG, &meta(), 6).is_err());
+    assert_eq!(fs::read(path).unwrap(), edited);
+}
+
+#[test]
+fn adopts_excel_summary_shared_headers_and_existing_drawing_across_rollover() {
+    let dir = tempdir().unwrap();
+    let rule = excel(dir.path());
+    let path = &rule.xlsx_path;
+    let summary = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>5</v></c></row></sheetData></worksheet>"#;
+    let strings = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="6" uniqueCount="6"><si><t>No.</t></si><si><t>Date</t></si><si><t>Title</t></si><si><t>Size</t></si><si><t>Note</t></si><si><t>集計</t></si></sst>"#;
+    let header = r#"<row r="1" ht="24" customHeight="1"><c r="A1" t="s" s="0"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c><c r="E1" t="s"><v>4</v></c></row>"#;
+    let cols = r#"<cols><col min="1" max="5" width="14" customWidth="1"/></cols>"#;
+    let audit = format!(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dimension ref="A1:E2"/>{cols}<sheetData>{header}<row r="2" spans="3:5"><c r="C2"><f>1+1</f><v>2</v></c><c r="E2" s="0"/></row></sheetData><drawing r:id="rId1"/></worksheet>"#
+    );
+    let logo = r#"<xdr:oneCellAnchor><xdr:from><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="85725" cy="152400"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="Logo"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>"#;
+    let drawing = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">{logo}</xdr:wsDr>"#
+    );
+    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><name val="Arial"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellXfs count="1"><xf fontId="0" fillId="0" borderId="0" numFmtId="0"/></cellXfs></styleSheet>"#;
+    write_template(path, &[
+        ("[Content_Types].xml", br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Default Extension="xml" ContentType="application/xml"/>
+            <Default Extension="png" ContentType="image/png"/>
+            <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+            <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+            <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+            <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+            <Override PartName="/xl/drawings/drawing2.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>
+            <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+            <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+        </Types>"#),
+        ("_rels/.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+        ("xl/workbook.xml", br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/><sheet name="Audit_01" sheetId="9" r:id="rId2"/></sheets><calcPr calcId="124519"/></workbook>"#),
+        ("xl/_rels/workbook.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+            <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet2.xml"/>
+            <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+            <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+        </Relationships>"#),
+        ("xl/worksheets/sheet1.xml", summary.as_bytes()),
+        ("xl/worksheets/sheet2.xml", audit.as_bytes()),
+        ("xl/worksheets/_rels/sheet2.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing2.xml"/></Relationships>"#),
+        ("xl/drawings/drawing2.xml", drawing.as_bytes()),
+        ("xl/drawings/_rels/drawing2.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/snap_0001.png"/></Relationships>"#),
+        ("xl/media/snap_0001.png", TALL),
+        ("xl/styles.xml", styles.as_bytes()),
+        ("xl/sharedStrings.xml", strings.as_bytes()),
+    ]);
+    assert_eq!(
+        package::progress(path, package::Format::Excel).unwrap(),
+        (0, 0)
+    );
+    for i in 1..=6 {
+        let result = append_image_to_xlsx(&rule, PNG, &meta(), i).unwrap();
+        assert_eq!(result.sheet_1based, (i - 1) / 4 + 1);
+    }
+    assert_eq!(
+        package::progress(path, package::Format::Excel).unwrap(),
+        (6, 6)
+    );
+    assert_eq!(read(path, "xl/sharedStrings.xml"), strings);
+    assert_eq!(read(path, "xl/styles.xml"), styles);
+    assert_eq!(read(path, "xl/worksheets/sheet1.xml"), summary);
+    let book = read(path, "xl/workbook.xml");
+    assert!(book.contains(r#"<sheet name="Summary" sheetId="1" r:id="rId1"/><sheet name="Audit_01" sheetId="9" r:id="rId2"/><sheet name="Audit_02" sheetId="10" r:id="rId2_1"/>"#));
+    assert!(book.contains(r#"<calcPr calcId="124519"/>"#));
+    let sheet = read(path, "xl/worksheets/sheet2.xml");
+    assert!(sheet.contains(header) && sheet.contains(cols));
+    assert!(sheet.contains(r#"<dimension ref="A1:I11"/>"#));
+    assert!(sheet.contains(r#"<c r="C2"><f>1+1</f><v>2</v></c>"#));
+    assert!(sheet.contains(r#"<c r="E2" s="0" t="inlineStr"><is><t>2</t>"#));
+    assert_eq!(sheet.matches("<drawing ").count(), 1);
+    let doc = roxmltree::Document::parse(&sheet).unwrap();
+    let coords: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("c"))
+        .map(|n| {
+            let c = CellCoord::parse_a1(n.attribute("r").unwrap()).unwrap();
+            (c.row, c.col)
+        })
+        .collect();
+    assert!(coords.windows(2).all(|pair| pair[0] < pair[1]));
+    let first = read(path, "xl/drawings/drawing2.xml");
+    let second = read(path, "xl/drawings/drawing3.xml");
+    assert_eq!(first.matches(logo).count(), 1);
+    assert_eq!(first.matches("<xdr:twoCellAnchor ").count(), 4);
+    assert_eq!(first.matches(r#"<xdr:cNvPr id="1""#).count(), 1);
+    assert!(first.contains(r#"r:embed="rId1_1""#));
+    assert_eq!(second.matches("<xdr:twoCellAnchor ").count(), 2);
+    assert!(read(path, "xl/worksheets/sheet3.xml").contains(r#"<t>5</t>"#));
+    assert!(read(path, "xl/worksheets/_rels/sheet3.xml.rels").contains("../drawings/drawing3.xml"));
+    assert!(read(path, "xl/_rels/workbook.xml.rels").contains("worksheets/sheet3.xml"));
+    assert!(read(path, "[Content_Types].xml").contains("/xl/sharedStrings.xml"));
+    check_template_parts(path, "docProps/snapmatrix_excel.json");
+
+    let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let mut image = Vec::new();
+    zip.by_name("xl/media/snap_0001.png")
+        .unwrap()
+        .read_to_end(&mut image)
+        .unwrap();
+    assert_eq!(image, TALL);
+    assert_eq!(
+        zip.file_names()
+            .filter(|n| n.starts_with("xl/media/"))
+            .count(),
+        7
+    );
+    drop(zip);
+    replace_part(path, "xl/media/snap_0001.png", PNG);
+    let edited = fs::read(path).unwrap();
+    assert!(append_image_to_xlsx(&rule, PNG, &meta(), 7).is_err());
+    assert_eq!(fs::read(path).unwrap(), edited);
+}
+
+#[test]
+fn missing_or_malformed_office_parts_are_not_adopted() {
+    let dir = tempdir().unwrap();
+    let w = word(dir.path());
+    let e = excel(dir.path());
+    let types: &[u8] =
+        br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#;
+    let word_xml: &[u8] = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
+    for entries in [
+        vec![("word/document.xml", word_xml)],
+        vec![("[Content_Types].xml", types)],
+        vec![
+            ("[Content_Types].xml", types),
+            ("word/document.xml", b"<unrelated/>"),
+            ("xl/workbook.xml", word_xml),
+        ],
+        vec![
+            ("[Content_Types].xml", types),
+            ("word/document.xml", word_xml),
+            ("docProps/snapmatrix_word.json", b"{}"),
+        ],
+    ] {
+        write_template(&w.docx_path, &entries);
+        let before = fs::read(&w.docx_path).unwrap();
+        fs::write(&e.xlsx_path, &before).unwrap();
+        assert!(package::progress(&w.docx_path, package::Format::Word).is_err());
+        assert!(package::progress(&e.xlsx_path, package::Format::Excel).is_err());
+        assert!(matches!(
+            append_image_to_docx(&w, PNG, &meta(), 1),
+            Err(snap_types::SnapError::OfficeWriteFailed(_))
+        ));
+        assert!(matches!(
+            append_image_to_xlsx(&e, PNG, &meta(), 1),
+            Err(snap_types::SnapError::OfficeWriteFailed(_))
+        ));
+        assert_eq!(fs::read(&w.docx_path).unwrap(), before);
+        assert_eq!(fs::read(&e.xlsx_path).unwrap(), before);
+    }
+}
+
+#[test]
+fn legacy_manifest_upgrades_and_then_protects_screenshot_bytes() {
+    let dir = tempdir().unwrap();
+    let rule = word(dir.path());
+    let path = &rule.docx_path;
+    let manifest = "docProps/snapmatrix_word.json";
+    append_image_to_docx(&rule, PNG, &meta(), 41).unwrap();
+    let mut data: serde_json::Value = serde_json::from_str(&read(path, manifest)).unwrap();
+    data["version"] = 1.into();
+    data.as_object_mut().unwrap().remove("template");
+    data["parts"]
+        .as_object_mut()
+        .unwrap()
+        .remove("word/media/snap_0001.png");
+    replace_part(path, manifest, &serde_json::to_vec(&data).unwrap());
+    assert_eq!(
+        package::progress(path, package::Format::Word).unwrap(),
+        (1, 41)
+    );
+    append_image_to_docx(&rule, PNG, &meta(), 42).unwrap();
+    check_template_parts(path, manifest);
+    assert_eq!(
+        read(path, "word/document.xml")
+            .matches("<w:drawing>")
+            .count(),
+        2
+    );
+    replace_part(path, "word/media/snap_0001.png", TALL);
+    let before = fs::read(path).unwrap();
+    assert!(package::progress(path, package::Format::Word).is_err());
+    assert!(append_image_to_docx(&rule, PNG, &meta(), 43).is_err());
+    assert_eq!(before, fs::read(path).unwrap());
+}
+
+#[test]
+fn narrow_template_limits_the_word_grid_without_an_extra_cover_page() {
+    let dir = tempdir().unwrap();
+    let rule = word(dir.path());
+    let path = &rule.docx_path;
+    let section = r#"<w:sectPr><w:pgSz w:w="10000" w:h="12000"/><w:pgMar w:top="1000" w:right="1000" w:bottom="1000" w:left="1000" w:header="300" w:footer="300" w:gutter="200"/></w:sectPr>"#;
+    let document = format!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{section}</w:body></w:document>"#
+    );
+    write_template(path, &[
+        ("[Content_Types].xml", br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#),
+        ("word/document.xml", document.as_bytes()),
+    ]);
+    let report = append_image_to_docx(&rule, PNG, &meta(), 1).unwrap();
+    let doc = read(path, "word/document.xml");
+    assert!(doc.contains(section));
+    assert!(!doc.contains(r#"<w:br w:type="page"/>"#));
+    assert!(doc.contains(r#"<w:tblW w:w="7800" w:type="dxa"/>"#));
+    assert!(doc.contains(r#"<w:trHeight w:val="4999" w:hRule="exact"/>"#));
+    assert_eq!(report.cx_emu, (3900 - 2 * 113) * 635);
+}
