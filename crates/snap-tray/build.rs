@@ -82,8 +82,8 @@ fn main() {
         r#"1 ICON "snapmatrix.ico"
 #define VS_VERSION_INFO 1
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,2,0,0
- PRODUCTVERSION 0,2,0,0
+ FILEVERSION 0,3,0,0
+ PRODUCTVERSION 0,3,0,0
  FILEOS 0x40004
  FILETYPE 1
 BEGIN
@@ -93,9 +93,9 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "SnapMatrix\0"
             VALUE "FileDescription", "SnapMatrix Screenshot & Office Pipeline\0"
-            VALUE "FileVersion", "0.2.0\0"
+            VALUE "FileVersion", "0.3.0\0"
             VALUE "ProductName", "SnapMatrix\0"
-            VALUE "ProductVersion", "0.2.0\0"
+            VALUE "ProductVersion", "0.3.0\0"
         END
     END
     BLOCK "VarFileInfo"

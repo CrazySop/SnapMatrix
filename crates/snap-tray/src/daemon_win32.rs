@@ -1,5 +1,7 @@
 //! Command mapping is independent of the Win32 window and message pump.
+#[cfg(not(windows))]
 use std::io;
+#[cfg(not(windows))]
 use std::path::Path;
 
 use snap_capture::parse_hotkey;
@@ -74,78 +76,217 @@ pub fn run_daemon(_: &Path, _: Option<&Path>, _: Option<u32>) -> io::Result<()> 
     ))
 }
 
-#[cfg(windows)]
-pub use native::{activate_studio, attach_parent_console, run_daemon, show_error, AppIcon};
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    Quiet,
+    Launcher,
+    Settings,
+}
+
+#[cfg(not(windows))]
+pub fn run_gui(path: &Path, cursor: Option<&Path>, _: Startup) -> io::Result<()> {
+    run_daemon(path, cursor, None)
+}
 
 #[cfg(windows)]
-mod native {
-    use std::mem::size_of;
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    use std::ptr::{null, null_mut};
-    use std::time::Duration;
+pub(crate) use host::coordinate_cli;
+#[cfg(windows)]
+pub use host::{activate_studio, attach_parent_console, run_daemon, run_gui, show_error, AppIcon};
+#[cfg(windows)]
+mod resident;
 
-    use windows_sys::core::w;
-    use windows_sys::Win32::Foundation::{
-        GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
-        POINT, RECT, WPARAM,
-    };
-    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
-    use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateBitmap, CreateFontW, CreateRoundRectRgn, DeleteObject, DrawTextW,
-        Ellipse, EndPaint, FillRect, GetStockObject, InvalidateRect, SelectObject, SetBkMode,
-        SetDCBrushColor, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DC_BRUSH, DEFAULT_CHARSET,
-        DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, NULL_PEN,
-        PAINTSTRUCT, TRANSPARENT,
-    };
-    use windows_sys::Win32::System::Console::{
-        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
-    };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-    use windows_sys::Win32::UI::HiDpi::{
-        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetCapture, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey,
-    };
-    use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW,
-        LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, RegisterClassW,
-        RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
-        UnregisterClassW, GWLP_USERDATA, HICON, ICONINFO, IDC_ARROW, IMAGE_ICON, MB_ICONERROR,
-        MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SPI_GETWORKAREA,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_ERASEBKGND, WM_HOTKEY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT,
-        WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    };
-
-    use super::{
-        hotkey_binding, io, menu_command, pill_action, Command, Path, SnapError, ACTIONS, ACTIVE,
-        BUTTON_START, BUTTON_WIDTH, EXIT, FIRST_ACTION, FIRST_PROFILE, HEIGHT, PILL, STUDIO, WIDTH,
-    };
-    use crate::studio_server::{open_browser, Session, SharedSession, StudioServer};
+#[cfg(windows)]
+mod host {
+    use super::{hotkey_binding, SnapError, Startup, EXIT, STUDIO};
     use crate::{
-        execute_capture_shot_with_options, format_pill_badge, SnapMatrixConfig, StudioHostManager,
+        native::{self, wide, Hidden},
+        SnapMatrixConfig,
     };
-
-    const TRAY: u32 = WM_APP + 1;
-    const MENU: u32 = WM_APP + 2;
-    const COMMAND: u32 = WM_APP + 3;
-    const REFRESH: u32 = WM_APP + 4;
-    const STUDIO_DONE: u32 = WM_APP + 5;
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain([0]).collect()
+    use std::{
+        cell::{Cell, RefCell},
+        io,
+        os::windows::io::{FromRawHandle, OwnedHandle},
+        path::Path,
+        ptr::{null, null_mut},
+        time::Duration,
+    };
+    use windows_sys::{
+        core::w,
+        Win32::{
+            Foundation::{
+                GetLastError, ERROR_ALREADY_EXISTS, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
+                WPARAM,
+            },
+            Graphics::Gdi::{CreateBitmap, DeleteObject},
+            System::{
+                Console::{
+                    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+                    STD_OUTPUT_HANDLE,
+                },
+                LibraryLoader::GetModuleHandleW,
+                Ole::{OleInitialize, OleUninitialize},
+                RemoteDesktop as wts,
+                Threading::{CreateMutexW, GetCurrentProcessId},
+            },
+            UI::{
+                HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+                Input::KeyboardAndMouse as kb,
+                Shell as shell,
+                WindowsAndMessaging::{
+                    self as wm, CreateIconIndirect, DestroyIcon, GetSystemMetrics, LoadIconW,
+                    LoadImageW, HICON, ICONINFO, IMAGE_ICON, SM_CXSMICON,
+                },
+            },
+        },
+    };
+    const TRAY: u32 = wm::WM_APP + 1;
+    pub const MENU: u32 = wm::WM_APP + 2;
+    pub const COMMAND: u32 = wm::WM_APP + 3;
+    pub const READY: u32 = wm::WM_APP + 6;
+    pub const LAUNCHER: usize = 10;
+    pub const LOCK: u32 = wm::WM_APP + 7;
+    pub const UNLOCK: u32 = wm::WM_APP + 10;
+    const SUSPEND: u32 = wm::WM_APP + 8;
+    const RESUME: u32 = wm::WM_APP + 9;
+    const ACK: usize = 0x534d02;
+    thread_local! {
+        static CLI:RefCell<Option<(usize,Hidden)>>=const{RefCell::new(None)};
+        static BUSY:Cell<bool>=const{Cell::new(false)};
+        static TASKBAR:Cell<u32>=const{Cell::new(0)};
+    }
+    pub fn busy(value: bool) {
+        BUSY.set(value)
+    }
+    pub fn suspended() -> bool {
+        CLI.with(|v| v.borrow().is_some())
     }
 
+    pub struct CliGuard(HWND);
+    impl Drop for CliGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                native::post(self.0, RESUME, unsafe { GetCurrentProcessId() } as usize);
+            }
+        }
+    }
+    pub fn coordinate_cli() -> Result<CliGuard, SnapError> {
+        unsafe {
+            let h = wm::FindWindowW(w!("SnapMatrix.CursorPill"), null());
+            if !h.is_null() {
+                let mut ack = 0;
+                if wm::SendMessageTimeoutW(
+                    h,
+                    SUSPEND,
+                    GetCurrentProcessId() as usize,
+                    0,
+                    wm::SMTO_ABORTIFHUNG | wm::SMTO_BLOCK,
+                    2000,
+                    &mut ack,
+                ) == 0
+                    || ack != ACK
+                {
+                    return Err(SnapError::CaptureFailed(
+                        "驻留程序忙，无法确认界面已隐藏".into(),
+                    ));
+                }
+            }
+            Ok(CliGuard(h))
+        }
+    }
+    pub fn activate_studio() -> io::Result<bool> {
+        activate(STUDIO)
+    }
+    fn activate(id: usize) -> io::Result<bool> {
+        unsafe {
+            let h = wm::FindWindowW(w!("SnapMatrix.CursorPill"), null());
+            if h.is_null() {
+                return Ok(false);
+            }
+            let mut pid = 0;
+            wm::GetWindowThreadProcessId(h, &mut pid);
+            wm::AllowSetForegroundWindow(pid);
+            if wm::PostMessageW(h, COMMAND, id, 0) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(true)
+        }
+    }
+    fn claim(start: Startup) -> io::Result<Option<OwnedHandle>> {
+        let h = unsafe { CreateMutexW(null(), 0, w!("Local\\SnapMatrix.Daemon.v1")) };
+        let code = unsafe { GetLastError() };
+        if h.is_null() {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        let guard = unsafe { OwnedHandle::from_raw_handle(h) };
+        if code != ERROR_ALREADY_EXISTS {
+            return Ok(Some(guard));
+        }
+        if start == Startup::Quiet {
+            return Ok(None);
+        }
+        for _ in 0..80 {
+            if activate(if start == Startup::Settings {
+                STUDIO
+            } else {
+                LAUNCHER
+            })? {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(io::Error::other("已运行的 SnapMatrix 暂时无法响应。"))
+    }
+
+    unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            match msg {
+                TRAY => match lp as u32 {
+                    wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK => {
+                        native::post(hwnd, COMMAND, LAUNCHER)
+                    }
+                    wm::WM_RBUTTONUP | wm::WM_CONTEXTMENU => native::post(hwnd, MENU, 0),
+                    _ => {}
+                },
+                wm::WM_CLOSE => native::post(hwnd, COMMAND, EXIT),
+                wm::WM_WTSSESSION_CHANGE if wp == wm::WTS_SESSION_LOCK as usize => {
+                    CLI.with(|v| {
+                        if let Some((_, hidden)) = v.borrow_mut().as_mut() {
+                            hidden.cancel_restore();
+                        }
+                    });
+                    native::post(hwnd, LOCK, 0)
+                }
+                wm::WM_WTSSESSION_CHANGE if wp == wm::WTS_SESSION_UNLOCK as usize => {
+                    native::post(hwnd, UNLOCK, 0)
+                }
+                wm::WM_DISPLAYCHANGE => native::post(hwnd, native::CHANGED, 0),
+                wm::WM_THEMECHANGED | wm::WM_SETTINGCHANGE => native::post(hwnd, native::THEME, 0),
+                SUSPEND if !BUSY.get() && !suspended() => {
+                    BUSY.set(true);
+                    let result = Hidden::begin();
+                    BUSY.set(false);
+                    if let Ok(hidden) = result {
+                        CLI.with(|v| v.replace(Some((wp, hidden))));
+                        wm::SetTimer(hwnd, 9, 60000, None);
+                        return ACK as isize;
+                    }
+                }
+                RESUME | wm::WM_TIMER if msg == RESUME || wp == 9 => {
+                    if CLI.with(|v| {
+                        v.borrow()
+                            .as_ref()
+                            .is_some_and(|(id, _)| msg == wm::WM_TIMER || *id == wp)
+                    }) {
+                        wm::KillTimer(hwnd, 9);
+                        drop(CLI.with(RefCell::take));
+                    }
+                }
+                _ if msg != 0 && msg == TASKBAR.get() => native::post(hwnd, READY, 0),
+                _ => return wm::DefWindowProcW(hwnd, msg, wp, lp),
+            }
+        }
+        0
+    }
     pub fn attach_parent_console() {
         unsafe {
             // AttachConsole can replace both handles. Never disturb a pipe, even
@@ -161,48 +302,13 @@ mod native {
 
     pub fn show_error(message: &str) {
         unsafe {
-            MessageBoxW(
+            wm::MessageBoxW(
                 null_mut(),
                 wide(message).as_ptr(),
                 w!("SnapMatrix"),
-                MB_OK | MB_ICONERROR,
+                wm::MB_OK | wm::MB_ICONERROR,
             );
         }
-    }
-
-    pub fn activate_studio() -> io::Result<bool> {
-        unsafe {
-            let hwnd = FindWindowW(w!("SnapMatrix.CursorPill"), null());
-            if hwnd.is_null() {
-                return Ok(false);
-            }
-            if PostMessageW(hwnd, COMMAND, STUDIO, 0) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(true)
-    }
-
-    fn claim_instance() -> io::Result<Option<OwnedHandle>> {
-        let mutex = unsafe { CreateMutexW(null(), 0, w!("Local\\SnapMatrix.Daemon.v1")) };
-        let status = unsafe { GetLastError() };
-        if mutex.is_null() {
-            return Err(io::Error::from_raw_os_error(status as i32));
-        }
-        let guard = unsafe { OwnedHandle::from_raw_handle(mutex) };
-        if status != ERROR_ALREADY_EXISTS {
-            return Ok(Some(guard));
-        }
-        // A second double-click can arrive before the first CreateWindowExW.
-        for _ in 0..80 {
-            if activate_studio()? {
-                return Ok(None);
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        Err(io::Error::other(
-            "已运行的 SnapMatrix 暂时无法响应，请稍后重试。",
-        ))
     }
 
     pub struct AppIcon {
@@ -285,600 +391,246 @@ mod native {
         }
     }
 
-    fn paint(hwnd: HWND) {
-        let mut ps = PAINTSTRUCT::default();
-        // All drawing objects are selected only for this paint. Stock objects
-        // belong to GDI; the font is ours and must be deselected before deletion.
-        unsafe {
-            let dc = BeginPaint(hwnd, &mut ps);
-            if dc.is_null() {
-                return;
-            }
-            let brush = GetStockObject(DC_BRUSH);
-            let old_brush = SelectObject(dc, brush);
-            let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-            SetDCBrushColor(dc, 0x002a170f); // COLORREF for #0F172A
-            FillRect(
-                dc,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: WIDTH,
-                    bottom: HEIGHT,
-                },
-                brush,
-            );
-            SetDCBrushColor(dc, 0x0099d334);
-            Ellipse(dc, 7, 13, 14, 20);
-            let font = CreateFontW(
-                -11,
-                0,
-                0,
-                0,
-                FW_MEDIUM as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.into(),
-                0,
-                0,
-                CLEARTYPE_QUALITY.into(),
-                0,
-                w!("Segoe UI"),
-            );
-            let old_font = SelectObject(dc, font);
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, 0x00fcfaf8);
-            let mut title = [0u16; 256];
-            let len = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-            let badge = String::from_utf16_lossy(&title[..len as usize]);
-            let flags = DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER;
-            let line = if badge.contains(" | ") {
-                HEIGHT / 2
-            } else {
-                HEIGHT
-            };
-            for (row, text) in badge.splitn(2, " | ").enumerate() {
-                let top = row as i32 * line;
-                let mut area = RECT {
-                    left: 18,
-                    right: BUTTON_START - 2,
-                    top,
-                    bottom: top + line,
-                };
-                DrawTextW(
-                    dc,
-                    wide(text).as_ptr(),
-                    -1,
-                    &mut area,
-                    flags | DT_END_ELLIPSIS,
-                );
-            }
-            SetDCBrushColor(dc, 0x00553223);
-            SetTextColor(dc, 0x00eee5a5);
-            for (i, label) in ["+W", "Pg", "+X", "Sh"].iter().enumerate() {
-                let left = BUTTON_START + i as i32 * BUTTON_WIDTH;
-                FillRect(
-                    dc,
-                    &RECT {
-                        left,
-                        top: 7,
-                        right: left + 1,
-                        bottom: 25,
-                    },
-                    brush,
-                );
-                let mut area = RECT {
-                    left,
-                    top: 0,
-                    right: left + BUTTON_WIDTH,
-                    bottom: HEIGHT,
-                };
-                DrawTextW(dc, wide(label).as_ptr(), -1, &mut area, flags | DT_CENTER);
-            }
-            SelectObject(dc, old_font);
-            DeleteObject(font);
-            SelectObject(dc, old_pen);
-            SelectObject(dc, old_brush);
-            EndPaint(hwnd, &ps);
-        }
+    #[derive(Clone, Copy)]
+    struct Registered {
+        key: (u32, u32),
+        id: i32,
+        row: usize,
     }
-
-    fn point(lparam: LPARAM) -> (i32, i32) {
-        (i32::from(lparam as i16), i32::from((lparam >> 16) as i16))
-    }
-
-    // Never borrow session state inside a reentrant Win32 callback. The outer
-    // pump handles commands after popup tracking and paint callbacks return.
-    unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        unsafe {
-            match msg {
-                WM_ERASEBKGND => return 1,
-                WM_PAINT => paint(hwnd),
-                WM_LBUTTONDOWN => {
-                    let (x, y) = point(lp);
-                    if let Some(action) = pill_action(x, y) {
-                        if let Some(idx) = ACTIONS.iter().position(|&name| name == action) {
-                            PostMessageW(hwnd, COMMAND, FIRST_ACTION + idx, 0);
-                        }
-                    } else {
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp);
-                        SetCapture(hwnd);
-                    }
-                }
-                WM_MOUSEMOVE if GetCapture() == hwnd => {
-                    let (dx, dy) = point(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-                    let mut pt = POINT::default();
-                    if GetCursorPos(&mut pt) != 0 {
-                        SetWindowPos(
-                            hwnd,
-                            null_mut(),
-                            pt.x - dx,
-                            pt.y - dy,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-                }
-                WM_LBUTTONUP if GetCapture() == hwnd => {
-                    ReleaseCapture();
-                }
-                TRAY if matches!(lp as u32, WM_RBUTTONUP | WM_CONTEXTMENU) => {
-                    PostMessageW(hwnd, MENU, 0, 0);
-                }
-                TRAY if lp as u32 == WM_LBUTTONDBLCLK => {
-                    PostMessageW(hwnd, COMMAND, STUDIO, 0);
-                }
-                WM_RBUTTONUP => {
-                    PostMessageW(hwnd, MENU, 0, 0);
-                }
-                WM_CLOSE => {
-                    PostMessageW(hwnd, COMMAND, EXIT, 0);
-                }
-                _ => return DefWindowProcW(hwnd, msg, wp, lp),
-            }
-        }
-        0
-    }
-
-    struct Tray {
+    pub struct Trial {
         hwnd: HWND,
-        instance: HINSTANCE,
-        previous_dpi: DPI_AWARENESS_CONTEXT,
-        icon: NOTIFYICONDATAW,
-        _class_icon: AppIcon,
-        _tray_icon: AppIcon,
-        registered: Vec<i32>,
-        visible: bool,
+        installed: Vec<Registered>,
+        added: Vec<i32>,
+        errors: Vec<(usize, String)>,
     }
-
-    impl Drop for Tray {
+    impl Drop for Trial {
         fn drop(&mut self) {
-            self.unregister();
-            unsafe {
-                if !self.hwnd.is_null() {
-                    Shell_NotifyIconW(NIM_DELETE, &self.icon);
-                    DestroyWindow(self.hwnd);
-                }
-                UnregisterClassW(w!("SnapMatrix.CursorPill"), self.instance);
-                if !self.previous_dpi.is_null() {
-                    SetThreadDpiAwarenessContext(self.previous_dpi);
+            for id in self.added.drain(..) {
+                unsafe {
+                    kb::UnregisterHotKey(self.hwnd, id);
                 }
             }
         }
     }
-
+    pub struct Tray {
+        pub hwnd: HWND,
+        icon: shell::NOTIFYICONDATAW,
+        _app: AppIcon,
+        _small: AppIcon,
+        keys: Vec<Registered>,
+        pub errors: Vec<(usize, String)>,
+    }
     impl Tray {
         fn new() -> io::Result<Self> {
             unsafe {
+                let app = AppIcon::load(false)?;
+                let small = AppIcon::load(true)?;
                 let instance = GetModuleHandleW(null());
-                let class_icon = AppIcon::load(false)?;
-                let tray_icon = AppIcon::load(true)?;
-                let class = WNDCLASSW {
+                let name = w!("SnapMatrix.CursorPill");
+                let class = wm::WNDCLASSW {
                     lpfnWndProc: Some(window_proc),
                     hInstance: instance,
-                    hIcon: class_icon.handle(),
-                    hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                    lpszClassName: w!("SnapMatrix.CursorPill"),
+                    hIcon: app.handle(),
+                    lpszClassName: name,
                     ..Default::default()
                 };
-                if instance.is_null() || RegisterClassW(&class) == 0 {
+                if wm::RegisterClassW(&class) == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let mut tray = Self {
-                    hwnd: null_mut(),
-                    instance,
-                    icon: NOTIFYICONDATAW::default(),
-                    _class_icon: class_icon,
-                    _tray_icon: tray_icon,
-                    previous_dpi: SetThreadDpiAwarenessContext(
-                        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-                    ),
-                    registered: Vec::new(),
-                    visible: false,
-                };
-                let mut area = RECT::default();
-                if SystemParametersInfoW(
-                    SPI_GETWORKAREA,
-                    0,
-                    std::ptr::from_mut(&mut area).cast(),
-                    0,
-                ) == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                tray.hwnd = CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                    class.lpszClassName,
+                let hwnd = wm::CreateWindowExW(
+                    wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE,
+                    name,
                     w!("SnapMatrix"),
-                    WS_POPUP,
-                    area.right - WIDTH - 16,
-                    area.bottom - HEIGHT - 16,
-                    WIDTH,
-                    HEIGHT,
+                    wm::WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
                     null_mut(),
                     null_mut(),
                     instance,
                     null(),
                 );
-                if tray.hwnd.is_null() {
+                if hwnd.is_null() {
                     return Err(io::Error::last_os_error());
                 }
-                let region = CreateRoundRectRgn(0, 0, WIDTH + 1, HEIGHT + 1, HEIGHT, HEIGHT);
-                // SetWindowRgn takes ownership only on success.
-                if !region.is_null() && SetWindowRgn(tray.hwnd, region, 0) == 0 {
-                    DeleteObject(region);
-                }
-                let mut tip = [0; 128];
-                let label = wide("SnapMatrix");
-                tip[..label.len()].copy_from_slice(&label);
-                tray.icon = NOTIFYICONDATAW {
-                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                    hWnd: tray.hwnd,
+                native::exclude(hwnd);
+                wts::WTSRegisterSessionNotification(hwnd, 0);
+                TASKBAR.set(wm::RegisterWindowMessageW(w!("TaskbarCreated")));
+                let mut icon = shell::NOTIFYICONDATAW {
+                    cbSize: size_of::<shell::NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
                     uID: 1,
-                    uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                    uFlags: shell::NIF_ICON | shell::NIF_MESSAGE | shell::NIF_TIP,
                     uCallbackMessage: TRAY,
-                    hIcon: tray._tray_icon.handle(),
-                    szTip: tip,
+                    hIcon: small.handle(),
                     ..Default::default()
                 };
-                Ok(tray)
+                let label = wide("SnapMatrix");
+                icon.szTip[..label.len()].copy_from_slice(&label);
+                Ok(Self {
+                    hwnd,
+                    icon,
+                    _app: app,
+                    _small: small,
+                    keys: vec![],
+                    errors: vec![],
+                })
             }
         }
-
-        fn unregister(&mut self) {
-            for id in self.registered.drain(..) {
-                unsafe {
-                    UnregisterHotKey(self.hwnd, id);
-                }
-            }
-        }
-
-        fn register(&mut self, config: &SnapMatrixConfig) -> io::Result<()> {
-            self.unregister();
-            for (idx, profile) in config.profiles.iter().enumerate() {
-                let (mods, vk) = hotkey_binding(&profile.hotkey).map_err(io::Error::other)?;
-                let id = i32::try_from(idx + 1)
-                    .ok()
-                    .filter(|&n| n <= 0xbfff)
-                    .ok_or_else(|| io::Error::other("too many global hotkeys"))?;
-                if unsafe { RegisterHotKey(self.hwnd, id, mods, vk) } == 0 {
-                    eprintln!(
-                        "Cannot register {} ({}): {}",
-                        profile.hotkey,
-                        profile.profile_id,
-                        io::Error::last_os_error()
-                    );
-                    continue;
-                }
-                self.registered.push(id);
-            }
-            Ok(())
-        }
-
-        fn show(&mut self, visible: bool) {
-            self.visible = visible;
+        pub fn add(&self) {
             unsafe {
-                ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                shell::Shell_NotifyIconW(shell::NIM_ADD, &self.icon);
             }
         }
-
-        fn refresh(&self, session: &Session) -> io::Result<()> {
-            let layout = session.config.session_layout().map_err(io::Error::other)?;
-            let text = format_pill_badge(&session.cursor.snapshot_for_profile(&layout));
-            unsafe {
-                SetWindowTextW(self.hwnd, wide(&text).as_ptr());
-                InvalidateRect(self.hwnd, null(), 0);
+        pub fn tip(&mut self, label: &str) {
+            self.icon.szTip = [0; 128];
+            for (dst, ch) in self.icon.szTip[..127].iter_mut().zip(label.encode_utf16()) {
+                *dst = ch
             }
-            Ok(())
-        }
-
-        fn menu(&self, config: &SnapMatrixConfig) -> usize {
             unsafe {
-                let menu = CreatePopupMenu();
-                if menu.is_null() {
-                    return 0;
-                }
-                let add = |id, label: &str| {
-                    let flags = if id == PILL && self.visible {
-                        MF_CHECKED
-                    } else {
-                        MF_STRING
-                    };
-                    AppendMenuW(menu, flags, id, wide(label).as_ptr());
-                };
-                let separator = || {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                };
-                add(ACTIVE, "Capture Active Profile");
-                for (idx, p) in config.profiles.iter().enumerate() {
-                    add(
-                        FIRST_PROFILE + idx,
-                        &format!("{}\t{}", p.profile_id.replace('&', "&&"), p.hotkey),
-                    );
-                }
-                separator();
-                add(PILL, "Show Cursor Pill");
-                add(STUDIO, "Rule Studio...");
-                separator();
-                for (idx, label) in [
-                    "Skip Word Slot",
-                    "Force Next Word Page",
-                    "Skip Excel Cell",
-                    "Force Next Excel Sheet",
-                    "Reset Sequence",
-                ]
+                shell::Shell_NotifyIconW(shell::NIM_MODIFY, &self.icon);
+            }
+        }
+        pub fn lookup(&self, id: usize) -> Option<usize> {
+            self.keys
                 .iter()
-                .enumerate()
-                {
-                    add(FIRST_ACTION + idx, label);
-                }
-                separator();
-                add(EXIT, "Exit Daemon");
-                let mut pt = POINT::default();
-                GetCursorPos(&mut pt);
-                let previous = GetForegroundWindow();
-                SetForegroundWindow(self.hwnd);
-                let id = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                    pt.x,
-                    pt.y,
-                    0,
-                    self.hwnd,
-                    null(),
-                );
-                PostMessageW(self.hwnd, WM_NULL, 0, 0);
-                DestroyMenu(menu);
-                if !previous.is_null() && GetForegroundWindow() == self.hwnd {
-                    SetForegroundWindow(previous);
-                }
-                id as usize
-            }
+                .find(|k| k.id as usize == id)
+                .map(|k| k.row)
         }
-
-        fn capture(&mut self, session: &mut Session, profile_id: &str) -> io::Result<()> {
-            let profile = session
-                .config
-                .profile(profile_id)
-                .map_err(io::Error::other)?;
-            let visible = self.visible;
-            if visible {
-                self.show(false);
-                unsafe {
-                    DwmFlush();
+        // Reuse already registered chords even when two rows swap. A dropped
+        // trial rolls back only the newly acquired registrations.
+        pub fn stage(&self, c: &SnapMatrixConfig, startup: bool) -> io::Result<Trial> {
+            let mut trial = Trial {
+                hwnd: self.hwnd,
+                installed: vec![],
+                added: vec![],
+                errors: vec![],
+            };
+            for (row, b) in c.bindings.iter().enumerate() {
+                let Some(label) = &b.key else { continue };
+                let key = hotkey_binding(label).map_err(io::Error::other)?;
+                let id = if let Some(old) = self.keys.iter().find(|k| k.key == key) {
+                    old.id
+                } else {
+                    let id = (1..0xbfff)
+                        .find(|&id| {
+                            !self.keys.iter().any(|k| k.id == id) && !trial.added.contains(&id)
+                        })
+                        .ok_or_else(|| io::Error::other("快捷键过多"))?;
+                    if key.1 == 0x7b
+                        || unsafe { kb::RegisterHotKey(self.hwnd, id, key.0, key.1) } == 0
+                    {
+                        let reason = format!("{label} 已被占用");
+                        if !startup && !self.errors.contains(&(row, reason.clone())) {
+                            return Err(io::Error::other(reason));
+                        }
+                        trial.errors.push((row, reason));
+                        continue;
+                    }
+                    trial.added.push(id);
+                    id
+                };
+                trial.installed.push(Registered { row, key, id });
+            }
+            Ok(trial)
+        }
+        pub fn commit(&mut self, mut trial: Trial) {
+            for k in &self.keys {
+                if !trial.installed.iter().any(|new| new.id == k.id) {
+                    unsafe {
+                        kb::UnregisterHotKey(self.hwnd, k.id);
+                    }
                 }
             }
-            let before = session.cursor;
-            let result = execute_capture_shot_with_options(
-                &profile,
-                &mut session.cursor,
-                None,
-                None,
-                "",
-                true,
-                session.config.image_optimization.into(),
-                true,
-            );
-            if visible {
-                self.show(true);
-            }
-            if before != session.cursor {
-                if let Some(path) = &session.cursor_path {
-                    session.cursor.save(path)?;
-                }
-            }
-            match result {
-                Ok(shot) => println!("profile={profile_id} seq={}", shot.seq),
-                Err(SnapError::CaptureFailed(reason)) if reason == "capture cancelled" => {}
-                Err(e) => return Err(io::Error::other(e)),
-            }
-            Ok(())
+            self.keys = std::mem::take(&mut trial.installed);
+            self.errors = std::mem::take(&mut trial.errors);
+            trial.added.clear();
         }
     }
-
-    fn launch_studio(
-        session: &SharedSession,
-        host: &mut StudioHostManager,
-        hwnd: HWND,
-    ) -> io::Result<String> {
-        // The listener posts only numeric notifications. It is joined before HWND destruction.
-        let window = hwnd as usize;
-        let server = StudioServer::with_session(
-            session.clone(),
-            0,
-            Some(Box::new(move || unsafe {
-                PostMessageW(window as HWND, REFRESH, 0, 0);
-            })),
-        )?;
-        let url = server.url()?;
-        server.start(host, move || unsafe {
-            PostMessageW(window as HWND, STUDIO_DONE, 0, 0);
-        })?;
-        Ok(url)
+    impl Drop for Tray {
+        fn drop(&mut self) {
+            unsafe {
+                for k in &self.keys {
+                    kb::UnregisterHotKey(self.hwnd, k.id);
+                }
+                shell::Shell_NotifyIconW(shell::NIM_DELETE, &self.icon);
+                wts::WTSUnRegisterSessionNotification(self.hwnd);
+                wm::DestroyWindow(self.hwnd);
+                wm::UnregisterClassW(w!("SnapMatrix.CursorPill"), GetModuleHandleW(null()));
+            }
+        }
     }
-
-    pub fn run_daemon(
-        path: &Path,
-        cursor: Option<&Path>,
-        max_events: Option<u32>,
-    ) -> io::Result<()> {
-        // Keep the handle alive until after the window and hotkeys are gone.
-        let _instance = if max_events == Some(0) {
+    pub fn run_gui(path: &Path, cursor: Option<&Path>, start: Startup) -> io::Result<()> {
+        run(path, cursor, start, None)
+    }
+    pub fn run_daemon(path: &Path, cursor: Option<&Path>, max: Option<u32>) -> io::Result<()> {
+        run(path, cursor, Startup::Quiet, max)
+    }
+    fn run(path: &Path, cursor: Option<&Path>, start: Startup, max: Option<u32>) -> io::Result<()> {
+        let _guard = if max == Some(0) {
             None
         } else {
-            let Some(guard) = claim_instance()? else {
+            let Some(guard) = claim(start)? else {
                 return Ok(());
             };
             Some(guard)
         };
-        let shared = Session::load(path, cursor)?;
-        let lock = || {
-            shared
-                .lock()
-                .map_err(|_| io::Error::other("session unavailable"))
-        };
-        let mut config = lock()?.config.clone();
-        let mut tray = Tray::new()?;
-        if unsafe { Shell_NotifyIconW(NIM_ADD, &tray.icon) } == 0 {
-            eprintln!("snapmatrix: taskbar tray area unavailable; hotkeys and pill remain active until TaskbarCreated");
-        }
-        let mut host = StudioHostManager::new(&config);
-        let mut studio_url: Option<String> = None;
-        tray.register(&config)?;
-        tray.refresh(&*lock()?)?;
-        tray.show(config.show_cursor_pill);
-        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        println!(
-            "SnapMatrix ready, {} global hotkeys registered",
-            tray.registered.len()
-        );
-        let mut events = 0u32;
-        let mut msg = MSG::default();
-        while max_events.is_none_or(|limit| events < limit) {
-            match unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } {
-                -1 => return Err(io::Error::last_os_error()),
-                0 => break,
-                _ => {}
+        unsafe {
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if OleInitialize(null()) < 0 {
+                return Err(io::Error::other("无法初始化 OLE"));
             }
-            let command = match msg.message {
-                WM_HOTKEY => tray
-                    .registered
-                    .iter()
-                    .find(|&&id| id as usize == msg.wParam)
-                    .map(|&id| Command::Capture(Some(id as usize - 1))),
-                COMMAND => menu_command(msg.wParam, config.profiles.len()),
-                MENU => menu_command(tray.menu(&config), config.profiles.len()),
-                STUDIO_DONE => {
-                    studio_url = None;
-                    if let Err(e) = host.unload() {
-                        eprintln!("Studio: {e}");
-                    }
-                    continue;
-                }
-                REFRESH => {
-                    let state = lock()?;
-                    if config != state.config {
-                        if config.show_cursor_pill != state.config.show_cursor_pill {
-                            tray.show(state.config.show_cursor_pill);
-                        }
-                        if config.profiles.iter().map(|p| &p.hotkey).ne(state
-                            .config
-                            .profiles
-                            .iter()
-                            .map(|p| &p.hotkey))
-                        {
-                            tray.register(&state.config)?;
-                        }
-                        config = state.config.clone();
-                    }
-                    tray.refresh(&state)?;
-                    continue;
-                }
-                n if n != 0 && n == taskbar_created => {
-                    unsafe {
-                        Shell_NotifyIconW(NIM_ADD, &tray.icon);
-                    }
-                    continue;
-                }
-                _ => {
-                    unsafe {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                    continue;
-                }
-            };
-            let Some(command) = command else { continue };
-            events = events.saturating_add(1);
-            let result = match command {
-                Command::Exit => break,
-                Command::TogglePill => {
-                    tray.show(!tray.visible);
-                    Ok(())
-                }
-                Command::Step(action) => lock()?.step(action),
-                Command::Capture(index) => {
-                    let id = index.map_or(&config.active_profile_id, |i| {
-                        &config.profiles[i].profile_id
-                    });
-                    tray.capture(&mut *lock()?, id)
-                }
-                Command::OpenStudio => {
-                    if let Some(url) = &studio_url {
-                        open_browser(url)
-                    } else {
-                        launch_studio(&shared, &mut host, tray.hwnd).and_then(|url| {
-                            let result = open_browser(&url);
-                            if result.is_err() {
-                                host.unload()?;
-                            } else {
-                                studio_url = Some(url);
-                            }
-                            result
-                        })
-                    }
-                }
-            };
-            if let Err(e) = result {
-                eprintln!("SnapMatrix: {e}");
+            let result =
+                Tray::new().and_then(|tray| super::resident::run(tray, path, cursor, start, max));
+            OleUninitialize();
+            if !previous.is_null() {
+                SetThreadDpiAwarenessContext(previous);
             }
-            tray.refresh(&*lock()?)?;
+            result
         }
-        host.unload()
     }
 
     #[test]
     fn hidden_pill_has_native_pixel_bounds_and_posts_all_four_commands() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, GetWindowLongW, IsWindow, IsWindowVisible, PeekMessageW, SendMessageW,
-            GWL_EXSTYLE, PM_REMOVE,
-        };
         let tray = Tray::new().unwrap();
         let hwnd = tray.hwnd;
-        let mut rect = RECT::default();
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
         unsafe {
-            assert_ne!(GetClientRect(hwnd, &mut rect), 0);
-            assert_eq!((rect.right, rect.bottom), (280, 32));
-            assert_eq!(IsWindowVisible(hwnd), 0);
-            let flags = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            assert_eq!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & flags, flags);
-            for (i, x) in [185, 212, 239, 266].into_iter().enumerate() {
-                SendMessageW(hwnd, WM_LBUTTONDOWN, 0, x | (16 << 16));
-                let mut command = MSG::default();
+            assert_ne!(wm::GetClientRect(hwnd, &mut rect), 0);
+            assert_eq!((rect.right, rect.bottom), (0, 0));
+            assert_eq!(wm::IsWindowVisible(hwnd), 0);
+            let flags = wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE;
+            assert_eq!(
+                wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32 & flags,
+                flags
+            );
+            for (msg, lp, expected) in [
+                (TRAY, wm::WM_LBUTTONUP, LAUNCHER),
+                (TRAY, wm::WM_LBUTTONDBLCLK, LAUNCHER),
+                (wm::WM_CLOSE, 0, EXIT),
+            ] {
+                wm::SendMessageW(hwnd, msg, 0, lp as isize);
+                let mut command = wm::MSG::default();
                 assert_ne!(
-                    PeekMessageW(&mut command, hwnd, COMMAND, COMMAND, PM_REMOVE),
+                    wm::PeekMessageW(&mut command, hwnd, COMMAND, COMMAND, wm::PM_REMOVE),
                     0
                 );
-                assert_eq!(command.wParam, FIRST_ACTION + i);
+                assert_eq!(command.wParam, expected);
+                assert_eq!(wm::IsWindowVisible(hwnd), 0);
             }
+            native::post(hwnd, COMMAND, STUDIO);
+            let mut command = wm::MSG::default();
+            assert_ne!(
+                wm::PeekMessageW(&mut command, hwnd, COMMAND, COMMAND, wm::PM_REMOVE),
+                0
+            );
+            assert_eq!(command.wParam, STUDIO);
             drop(tray);
-            assert_eq!(IsWindow(hwnd), 0);
+            assert_eq!(wm::IsWindow(hwnd), 0);
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

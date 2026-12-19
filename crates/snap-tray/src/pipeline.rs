@@ -195,7 +195,10 @@ pub fn execute_capture_shot_with_options(
             use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
             let mut title = window_title.to_owned();
-            let frame = desktop_frame(profile.mode, rect, &mut title, cursor, interactive_ui)?;
+            let frame = {
+                let _resident = crate::daemon_win32::coordinate_cli()?;
+                desktop_frame(profile.mode, rect, &mut title, cursor, interactive_ui)?
+            };
             let mut time = SYSTEMTIME::default();
             unsafe { GetLocalTime(&mut time) };
             (
@@ -206,6 +209,26 @@ pub fn execute_capture_shot_with_options(
             )
         }
     };
+    publish_frame(
+        profile,
+        cursor,
+        frame,
+        copy,
+        encode_opts,
+        (title, date_ymd, timestamp_hms),
+    )
+    .map(|(summary, _, _)| summary)
+}
+
+/// Only consumes delivered pixels. Never re-enters a screen acquisition path.
+fn publish_frame(
+    profile: &OutputProfile,
+    cursor: &mut CursorController,
+    frame: RgbaFrame,
+    copy: bool,
+    encode_opts: ImageEncodeOptions,
+    (title, date_ymd, timestamp_hms): (String, String, String),
+) -> Result<(ShotExecutionSummary, RgbaFrame, Vec<u8>), SnapError> {
     let (png, encoded) = encode_png_optimized(&frame, encode_opts)?;
     drop(frame);
     let meta = CapturedFrameMeta {
@@ -235,7 +258,6 @@ pub fn execute_capture_shot_with_options(
         snap_capture::write_clipboard_multi_format(&encoded, saved_file.as_deref())?;
         cursor.next_seq = next;
     }
-    drop(encoded);
 
     let mut insert = |target, index: &mut u32| {
         let report = dispatch_office_capture(target, &png, &meta, seq, *index)?;
@@ -270,14 +292,260 @@ pub fn execute_capture_shot_with_options(
     // A successful encode-only shot also consumes a sequence.
     cursor.next_seq = next;
     let snapshot = cursor.snapshot_for_profile(profile);
-    Ok(ShotExecutionSummary {
-        seq,
-        meta,
-        saved_file,
-        clipboard_written: copy,
-        word_report,
-        excel_report,
-        pill_badge: format_pill_badge(&snapshot),
-        snapshot,
-    })
+    Ok((
+        ShotExecutionSummary {
+            seq,
+            meta,
+            saved_file,
+            clipboard_written: copy,
+            word_report,
+            excel_report,
+            pill_badge: format_pill_badge(&snapshot),
+            snapshot,
+        },
+        encoded,
+        png,
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) mod gui {
+    use super::{
+        publish_frame, CursorController, ImageEncodeOptions, OutputProfile, RgbaFrame, ScreenRect,
+        ShotExecutionSummary, SnapError,
+    };
+    use crate::{
+        native::{P, R},
+        SnapMatrixConfig,
+    };
+    use snap_capture::{
+        capture_virtual_rect_win32, capture_window_win32, enumerate_monitors_win32,
+        VirtualDesktopTopology,
+    };
+    use snap_types::{CaptureMode, MonitorScope};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Mode {
+        Region,
+        Window,
+        Full,
+    }
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Office {
+        pub word: bool,
+        pub excel: bool,
+    }
+    impl Office {
+        pub fn active(self) -> bool {
+            self.word || self.excel
+        }
+        pub fn label(self) -> &'static str {
+            match (self.word, self.excel) {
+                (true, true) => "Word + Excel",
+                (true, false) => "Word",
+                (false, true) => "Excel",
+                _ => "剪贴板",
+            }
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Output {
+        Copy,
+        Finish,
+        Word,
+        Excel,
+        Save,
+        Pin,
+    }
+    pub struct OutputPlan {
+        pub profile: OutputProfile,
+        pub options: ImageEncodeOptions,
+    }
+    impl OutputPlan {
+        pub fn new(
+            config: &SnapMatrixConfig,
+            mode: Mode,
+            action: Output,
+            continuous: Office,
+            legacy: Option<&str>,
+            edit: bool,
+        ) -> Result<Self, String> {
+            let options = config.image_optimization.into();
+            if action == Output::Finish {
+                if let Some(id) = legacy {
+                    return Ok(Self {
+                        profile: config.profile(id)?,
+                        options,
+                    });
+                }
+            }
+            let mut profile = config.session_layout()?;
+            profile.mode = match mode {
+                Mode::Region => CaptureMode::RegionInteractive,
+                Mode::Window => CaptureMode::WindowOrControlPicker,
+                Mode::Full => CaptureMode::FullScreen(config.capture.scope),
+            };
+            profile.file_sink = None;
+            profile.copy_to_clipboard = matches!(action, Output::Copy | Output::Finish);
+            let auto = action == Output::Finish && !edit;
+            if action == Output::Word || auto && continuous.word {
+                let w = profile.word_sink.as_mut().ok_or("请先选择 Word 排版规则")?;
+                w.docx_path = config
+                    .office_targets
+                    .word
+                    .clone()
+                    .ok_or("请先确认 Word 文件")?;
+                if let Some(caption) = &mut w.caption_template {
+                    *caption = caption.replace("{proj}", "SnapMatrix");
+                }
+            } else {
+                profile.word_sink = None
+            }
+            if action == Output::Excel || auto && continuous.excel {
+                profile
+                    .excel_sink
+                    .as_mut()
+                    .ok_or("请先选择 Excel 排版规则")?
+                    .xlsx_path = config
+                    .office_targets
+                    .excel
+                    .clone()
+                    .ok_or("请先确认 Excel 文件")?;
+            } else {
+                profile.excel_sink = None
+            }
+            Ok(Self { profile, options })
+        }
+        pub fn send(
+            self,
+            cursor: &mut CursorController,
+            frame: RgbaFrame,
+            title: String,
+        ) -> Result<(ShotExecutionSummary, RgbaFrame, Vec<u8>), SnapError> {
+            let mut time = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+            unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time) }
+            let date = format!("{:04}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay);
+            let clock = format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond);
+            publish_frame(
+                &self.profile,
+                cursor,
+                frame,
+                self.profile.copy_to_clipboard,
+                self.options,
+                (title, date, clock),
+            )
+        }
+    }
+
+    pub struct FrozenDesktop {
+        pub pixels: RgbaFrame,
+        pub bounds: R,
+        pub monitors: Vec<R>,
+        pub primary: R,
+        pub start: P,
+    }
+    pub enum Acquired {
+        Frozen(FrozenDesktop),
+        Direct(RgbaFrame, R),
+    }
+    #[derive(Clone, Copy)]
+    pub enum CaptureIntent {
+        Select(Mode),
+        Window(u64),
+        Screen(MonitorScope),
+        Repeat(ScreenRect),
+    }
+    /// Wave B replacement boundary. Selection, preview and delivery never call the backend.
+    pub fn acquire(intent: CaptureIntent, at: P) -> Result<Acquired, SnapError> {
+        if let CaptureIntent::Window(hwnd) = intent {
+            let r = snap_capture::get_shadowless_window_rect(hwnd)?;
+            let clear = || crate::native::unobstructed(hwnd as _, r.into());
+            if !clear() {
+                return Err(SnapError::CaptureFailed("窗口被遮挡，请重新选择".into()));
+            }
+            let frame = capture_window_win32(hwnd)?;
+            if snap_capture::get_shadowless_window_rect(hwnd)? != r || !clear() {
+                return Err(SnapError::CaptureFailed("窗口位置或遮挡状态已改变".into()));
+            }
+            return Ok(Acquired::Direct(frame, r.into()));
+        }
+        let topo = VirtualDesktopTopology::new(enumerate_monitors_win32()?)?;
+        let primary = topo
+            .monitors()
+            .iter()
+            .find(|m| m.is_primary)
+            .unwrap_or(&topo.monitors()[0])
+            .bounds();
+        let full = topo.bounds();
+        let intent = match intent {
+            CaptureIntent::Repeat(r)
+                if r.width == 0
+                    || r.height == 0
+                    || r.x < full.x
+                    || r.y < full.y
+                    || r.right() > full.right()
+                    || r.bottom() > full.bottom()
+                    || !topo
+                        .monitors()
+                        .iter()
+                        .any(|m| R::from(m.bounds()).intersect(r.into()).is_some()) =>
+            {
+                CaptureIntent::Select(Mode::Region)
+            }
+            _ => intent,
+        };
+        let bounds = match intent {
+            CaptureIntent::Screen(MonitorScope::CursorMonitor) => {
+                topo.monitor_at(at.0, at.1).map_or(primary, |m| m.bounds())
+            }
+            CaptureIntent::Screen(MonitorScope::PrimaryMonitor) => primary,
+            CaptureIntent::Repeat(r) => r,
+            _ => full,
+        };
+        let mut pixels = capture_virtual_rect_win32(bounds)?;
+        // Reserved GDI alpha must never punch transparent holes in a desktop capture.
+        for a in pixels.pixels.iter_mut().skip(3).step_by(4) {
+            *a = 255
+        }
+        if let CaptureIntent::Select(_) = intent {
+            Ok(Acquired::Frozen(FrozenDesktop {
+                pixels,
+                bounds: bounds.into(),
+                monitors: topo.monitors().iter().map(|m| m.bounds().into()).collect(),
+                primary: primary.into(),
+                start: at,
+            }))
+        } else {
+            Ok(Acquired::Direct(pixels, bounds.into()))
+        }
+    }
+    #[test]
+    fn one_shot_replaces_continuous_and_history_is_copy_only() {
+        let mut c = crate::default_industrial_config(std::path::Path::new("out"));
+        c.office_targets.word = Some("report.docx".into());
+        c.office_targets.excel = Some("sheet.xlsx".into());
+        let both = Office {
+            word: true,
+            excel: true,
+        };
+        for (action, edit, expected) in [
+            (Output::Finish, false, (true, true, true)),
+            (Output::Finish, true, (true, false, false)),
+            (Output::Excel, false, (false, false, true)),
+            (Output::Word, false, (false, true, false)),
+        ] {
+            let p = OutputPlan::new(&c, Mode::Region, action, both, None, edit)
+                .unwrap()
+                .profile;
+            assert_eq!(
+                (
+                    p.copy_to_clipboard,
+                    p.word_sink.is_some(),
+                    p.excel_sink.is_some()
+                ),
+                expected
+            );
+            assert!(p.file_sink.is_none());
+        }
+    }
 }
