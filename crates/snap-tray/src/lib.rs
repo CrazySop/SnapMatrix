@@ -4,10 +4,23 @@ pub mod cursor_pill;
 pub mod daemon_win32;
 #[cfg(windows)]
 mod icon;
+#[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+mod overlay_view;
+#[cfg(windows)]
+mod pin;
 pub mod pipeline;
 pub mod plan_preview;
+#[cfg(windows)]
+mod settings;
 pub mod studio_host;
+#[cfg(any(test, feature = "studio-compat"))]
 pub mod studio_server;
+#[cfg(windows)]
+mod toast;
 
 #[cfg(test)]
 mod tests;

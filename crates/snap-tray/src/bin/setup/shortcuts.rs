@@ -35,7 +35,9 @@ struct ShellLinkW {
     get_path: unsafe extern "system" fn(Raw, PWSTR, i32, Raw, u32) -> HRESULT,
     id_description_get_workdir: [usize; 5],
     set_workdir: unsafe extern "system" fn(Raw, PCWSTR) -> HRESULT,
-    arguments_through_resolve: [usize; 10],
+    get_arguments: usize,
+    set_arguments: unsafe extern "system" fn(Raw, PCWSTR) -> HRESULT,
+    hotkey_through_resolve: [usize; 8],
     set_path: unsafe extern "system" fn(Raw, PCWSTR) -> HRESULT,
 }
 
@@ -101,7 +103,7 @@ fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     }
 }
 
-fn shortcut(file: &Path, target: &Path, create: bool) -> io::Result<()> {
+fn shortcut(file: &Path, target: &Path, args: &str, create: bool) -> io::Result<()> {
     if !create && !file.is_file() {
         return Ok(());
     }
@@ -124,6 +126,7 @@ fn shortcut(file: &Path, target: &Path, create: bool) -> io::Result<()> {
         let storage = &**persist.0.cast::<*const PersistFile>();
         if create {
             check((shell.set_path)(link.0, wide(target).as_ptr()))?;
+            check((shell.set_arguments)(link.0, wide(args).as_ptr()))?;
             if let Some(parent) = target.parent() {
                 check((shell.set_workdir)(link.0, wide(parent).as_ptr()))?;
             }
@@ -150,22 +153,22 @@ fn shortcut(file: &Path, target: &Path, create: bool) -> io::Result<()> {
 fn update_folder(
     folder: &Path,
     dir: &Path,
-    entries: &[(&str, &str)],
+    entries: &[(&str, &str, &str)],
     create: bool,
 ) -> io::Result<()> {
     if create {
         fs::create_dir_all(folder)?;
     }
-    for &(name, exe) in entries {
-        shortcut(&folder.join(name), &dir.join(exe), create)?;
+    for &(name, exe, args) in entries {
+        shortcut(&folder.join(name), &dir.join(exe), args, create)?;
     }
     Ok(())
 }
 
-const LINKS: [(&str, &str); 3] = [
-    ("SnapMatrix.lnk", MAIN),
-    ("SnapMatrix Rule Studio.lnk", STUDIO),
-    ("Uninstall SnapMatrix.lnk", UNINSTALL),
+const LINKS: [(&str, &str, &str); 3] = [
+    ("SnapMatrix.lnk", MAIN, ""),
+    ("SnapMatrix Settings.lnk", MAIN, "--open-studio"),
+    ("Uninstall SnapMatrix.lnk", UNINSTALL, ""),
 ];
 
 pub fn update(options: &Options, create: bool) -> io::Result<()> {
@@ -174,13 +177,19 @@ pub fn update(options: &Options, create: bool) -> io::Result<()> {
         update_folder(
             &known_folder(&FOLDERID_Desktop)?,
             &options.dir,
-            &LINKS[..1],
+            &LINKS[..2],
             create,
         )?;
     }
     if options.start_menu {
         let folder = known_folder(&FOLDERID_Programs)?.join("SnapMatrix");
         update_folder(&folder, &options.dir, &LINKS, create)?;
+        shortcut(
+            &folder.join("SnapMatrix Rule Studio.lnk"),
+            &options.dir.join(STUDIO),
+            "",
+            false,
+        )?;
         if !create {
             let _ = fs::remove_dir(folder);
         }
@@ -194,19 +203,27 @@ fn saves_real_shell_links_and_removes_only_matching_targets() {
     let root = std::env::temp_dir().join(format!("SnapMatrix-lnk-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let folder = root.join("快捷方式");
-    for (_, name) in LINKS {
+    for name in [MAIN, UNINSTALL] {
         fs::write(root.join(name), b"temporary test target").unwrap();
     }
     update_folder(&folder, &root, &LINKS, true).unwrap();
     update_folder(&folder, &root.join("other"), &LINKS, false).unwrap();
-    for (name, _) in LINKS {
+    for (name, _, args) in LINKS {
         let data = fs::read(folder.join(name)).unwrap();
+        if !args.is_empty() {
+            let flag = wide(args)
+                .into_iter()
+                .take(args.len())
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            assert!(data.windows(flag.len()).any(|bytes| bytes == flag));
+        }
         assert_eq!(&data[..8], &[0x4c, 0, 0, 0, 1, 0x14, 2, 0]);
     }
     // Reload through IPersistFile and compare each IShellLinkW target before deleting.
     update_folder(&folder, &root, &LINKS, false).unwrap();
     fs::remove_dir(folder).unwrap();
-    for (_, name) in LINKS {
+    for name in [MAIN, UNINSTALL] {
         fs::remove_file(root.join(name)).unwrap();
     }
     fs::remove_dir(root).unwrap();

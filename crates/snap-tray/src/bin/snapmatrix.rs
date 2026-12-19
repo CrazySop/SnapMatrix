@@ -25,11 +25,10 @@ snapmatrix [--gui-daemon]
 snapmatrix --open-studio [--config <path>] [--cursor <cursor.json>]
 snapmatrix init-config <path>
 snapmatrix daemon [--config <path>] [--cursor <cursor.json>] [--max-events <N>]
-snapmatrix studio [--config <path>] [--cursor <cursor.json>] [--port <0|u16>] [--no-open]
 snapmatrix capture --config <path> [--profile <id>] [--cursor <cursor.json>] [--rect x,y,w,h | --synthetic WxH] [--title <win_title>] [--no-clipboard] [--interactive]
 snapmatrix batch-capture --config <path> [--profile <id>] [--cursor <cursor.json>] --shots <N> [--synthetic WxH] [--title <win_title>] [--no-clipboard]
   Region profiles default to the primary monitor. Repeat uses the last saved rectangle when available.
-  Daemon counts hotkey, pill and menu commands. Use --max-events 0 for an initialization check.
+  Daemon counts hotkey and menu commands. Use --max-events 0 for an initialization check.
 snapmatrix status [--config <path>] [--cursor <cursor.json>]
 snapmatrix preview-plan --config <path> [--profile <id>] [--shots <N>] [--cursor <cursor.json>]
 snapmatrix cursor <skip-word|next-page|skip-excel|next-sheet|reset> --cursor <cursor.json> --config <path>
@@ -206,16 +205,20 @@ fn run_capture(
 
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
-    let command = args.next().unwrap_or_else(|| "--gui-daemon".into());
-    if command == "--gui-daemon" {
+    let command = args.next().unwrap_or_default();
+    if command.is_empty() || command == "--gui-daemon" {
         if args.next().is_some() {
             return Err(USAGE.into());
         }
         let (config, cursor) = resolve_default_paths()?;
-        return Ok(snap_tray::daemon_win32::run_daemon(
+        return Ok(snap_tray::daemon_win32::run_gui(
             &config,
             Some(&cursor),
-            None,
+            if command.is_empty() {
+                snap_tray::daemon_win32::Startup::Launcher
+            } else {
+                snap_tray::daemon_win32::Startup::Quiet
+            },
         )?);
     }
     if matches!(command.as_str(), "-h" | "--help") {
@@ -237,6 +240,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    if command == "studio" {
+        return Err("浏览器服务已停用。请使用 --open-studio 打开原生设置。".into());
+    }
     let action = if command == "cursor" {
         Some(args.next().ok_or(USAGE)?)
     } else {
@@ -259,11 +265,22 @@ fn run() -> Result<(), Box<dyn Error>> {
     let path = flags.remove("--config").map(PathBuf::from);
     let mut cursor_path = flags.remove("--cursor").map(PathBuf::from);
     if command == "--open-studio" && flags.is_empty() {
-        return Ok(snap_tray::studio_server::open_studio(path, cursor_path)?);
+        let (path, default_cursor) = match path {
+            Some(p) => {
+                let cursor = p.with_file_name("cursor.json");
+                (p, cursor)
+            }
+            None => resolve_default_paths()?,
+        };
+        return Ok(snap_tray::daemon_win32::run_gui(
+            &path,
+            Some(cursor_path.as_deref().unwrap_or(&default_cursor)),
+            snap_tray::daemon_win32::Startup::Settings,
+        )?);
     }
     let path = match path {
         Some(path) => path,
-        None if matches!(command.as_str(), "daemon" | "studio" | "status") => {
+        None if matches!(command.as_str(), "daemon" | "status") => {
             let (path, cursor) = resolve_default_paths()?;
             if cursor_path.is_none() && (command != "status" || cursor.is_file()) {
                 cursor_path = Some(cursor);
@@ -276,19 +293,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut profile_id = None;
     let mut output = None;
     match command.as_str() {
-        "studio" => {
-            let port = flags
-                .remove("--port")
-                .map(|s| s.parse::<u16>())
-                .transpose()?
-                .unwrap_or(0);
-            let no_open = flags.remove("--no-open").is_some();
-            if !flags.is_empty() {
-                return Err(USAGE.into());
-            }
-            snap_tray::studio_server::run_studio(&path, cursor_path.as_deref(), port, no_open)?;
-            return Ok(());
-        }
         "daemon" => {
             let limit = flags
                 .remove("--max-events")

@@ -133,19 +133,17 @@ fn double_click_bootstraps_and_both_launchers_message_the_resident() {
         let root = Sandbox::new("gui");
         let main = root.0.join("SnapMatrix.exe");
         fs::copy(MAIN, &main).unwrap();
-        for (path, args) in [
-            (main.as_path(), &[][..]),
-            (main.as_path(), &["--gui-daemon"]),
-            (main.as_path(), &["--open-studio"]),
-            (Path::new(STUDIO), &[]),
+        for (path, args, expected) in [
+            (main.as_path(), &[][..], Some(10)),
+            (main.as_path(), &["--gui-daemon"], None),
+            (main.as_path(), &["--open-studio"], Some(3)),
+            (Path::new(STUDIO), &[], Some(3)),
         ] {
             success(root.command(path).args(args));
             let mut msg = MSG::default();
-            assert_ne!(
-                PeekMessageW(&mut msg, hwnd, WM_APP + 3, WM_APP + 3, PM_REMOVE),
-                0
-            );
-            assert_eq!((msg.wParam, msg.lParam), (3, 0));
+            let got = PeekMessageW(&mut msg, hwnd, WM_APP + 3, WM_APP + 3, PM_REMOVE) != 0;
+            assert_eq!(got.then_some(msg.wParam), expected);
+            assert_eq!(msg.lParam, 0);
         }
         assert!(root.0.join("local/SnapMatrix/config.json").is_file());
         DestroyWindow(hwnd);

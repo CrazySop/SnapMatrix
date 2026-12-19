@@ -450,3 +450,128 @@ fn studio_escapes_embedded_json_without_corrupting_profile_data() {
     let data: serde_json::Value = serde_json::from_str(json).unwrap();
     assert_eq!(data["config"], serde_json::to_value(&config).unwrap());
 }
+
+#[cfg(windows)]
+#[test]
+fn isolated_native_surfaces_never_bake_chrome_into_export() {
+    use crate::{
+        config_store::Theme,
+        launcher::{History, Launcher, State},
+        native::{self, R},
+        overlay_view::Overlay,
+        pipeline::gui::{FrozenDesktop, Mode, Office},
+        settings::Settings,
+    };
+    use std::ptr::null;
+    use windows_sys::Win32::{
+        System::StationsAndDesktops as desktop, UI::WindowsAndMessaging as wm,
+    };
+    // This desktop is never made the input desktop. No real screenshot, system
+    // keyboard events, global registrations, file dialogs or clipboard writes.
+    let name = native::wide(&format!("SnapMatrix-test-{}", std::process::id()));
+    let handle = unsafe {
+        desktop::CreateDesktopW(
+            name.as_ptr(),
+            null(),
+            null(),
+            0,
+            desktop::DESKTOP_READOBJECTS
+                | desktop::DESKTOP_WRITEOBJECTS
+                | desktop::DESKTOP_CREATEWINDOW
+                | desktop::DESKTOP_CREATEMENU,
+            null(),
+        )
+    };
+    assert!(!handle.is_null(), "{}", io::Error::last_os_error());
+    let id = handle as usize;
+    let worker = std::thread::spawn(move || {
+        assert_ne!(
+            unsafe { desktop::SetThreadDesktop(id as desktop::HDESK) },
+            0
+        );
+        let mut config = defaults();
+        config.ui.theme = Theme::Light;
+        let t = native::palette(&config.ui.theme);
+        let history = History::default();
+        let cursor = CursorController::default();
+        let state = State {
+            config: &config,
+            cursor: &cursor,
+            history: &history,
+            office: Office::default(),
+            conflict: None,
+            theme: t,
+        };
+        let a = Launcher::new(&state).unwrap();
+        a.window.show(false);
+        a.paint(&state).unwrap();
+        let mut e = Settings::new(4, &config, Path::new("config.json"), &[]).unwrap();
+        e.window.show(false);
+        e.paint(&cursor, &[]).unwrap();
+        e.excel = true;
+        e.draft.ui.theme = Theme::Dark;
+        e.paint(&cursor, &[]).unwrap();
+        let hidden = native::Hidden::begin().unwrap();
+        assert!(!a.window.visible() && !e.window.visible());
+        let bounds = R::new(0, 0, 800, 480);
+        let src = FrozenDesktop {
+            pixels: snap_capture::RgbaFrame::new(
+                800,
+                480,
+                96,
+                96,
+                [5, 47, 98, 255].repeat(800 * 480),
+            )
+            .unwrap(),
+            bounds,
+            monitors: vec![bounds],
+            primary: bounds,
+            start: (110, 120),
+        };
+        let mut v = Overlay::new(
+            src,
+            Mode::Region,
+            &config.capture,
+            t,
+            None,
+            None,
+            String::new(),
+        )
+        .unwrap();
+        let hwnd = v.owner();
+        for (message, x, y) in [
+            (wm::WM_LBUTTONDOWN, 110, 120),
+            (wm::WM_MOUSEMOVE, 409, 299),
+            (wm::WM_LBUTTONUP, 409, 299),
+        ] {
+            let m = wm::MSG {
+                hwnd,
+                message,
+                pt: windows_sys::Win32::Foundation::POINT { x, y },
+                ..Default::default()
+            };
+            v.event(&m).unwrap();
+        }
+        let (frame, region) = v.export().unwrap().unwrap();
+        assert_eq!(region, R::new(110, 120, 300, 180));
+        assert_eq!(frame.pixels, [5, 47, 98, 255].repeat(300 * 180));
+        drop(v);
+        drop(hidden);
+        assert!(a.window.visible() && e.window.visible());
+        let mut pin =
+            crate::pin::Pin::new(frame.clone(), Some((110, 120)), &config.pin, t).unwrap();
+        pin.click_through(true, t).unwrap();
+        let h = pin.window.hwnd;
+        let style = || unsafe { wm::GetWindowLongW(h, wm::GWL_EXSTYLE) as u32 };
+        assert_ne!(style() & wm::WS_EX_TRANSPARENT, 0);
+        pin.click_through(false, t).unwrap();
+        assert_eq!(style() & wm::WS_EX_TRANSPARENT, 0);
+        let card = crate::toast::Card::new(frame, (110, 120), t).unwrap();
+        assert!(card.window.visible());
+    });
+    let outcome = worker.join();
+    unsafe {
+        desktop::CloseDesktop(handle);
+    }
+    outcome.unwrap();
+}

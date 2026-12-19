@@ -67,21 +67,21 @@ const CONTROLS: &[Control] = &[
     Control(
         MENU,
         "BUTTON",
-        "创建开始菜单快捷方式 (含 Rule Studio 配置台)",
+        "创建开始菜单快捷方式 (含 SnapMatrix 设置)",
         CHECK,
         [28, 208, 482, 24],
     ),
     Control(
         STARTUP,
         "BUTTON",
-        "开机自动后台常驻热键",
+        "登录后在后台启用截图快捷键",
         CHECK,
         [28, 238, 482, 24],
     ),
     Control(
         LAUNCH,
         "BUTTON",
-        "安装完成后立即运行 SnapMatrix",
+        "安装完成后打开 SnapMatrix 主窗",
         CHECK,
         [28, 268, 482, 24],
     ),
@@ -155,7 +155,7 @@ fn paint(hwnd: HWND) {
         for (text, top, bottom, height, weight, color) in [
             ("安装 SnapMatrix", 12, 48, 25, FW_SEMIBOLD, 0x00ffffff),
             (
-                "使用全局热键截图，自动归档到 Word 和 Excel",
+                "F1 截图，F3 贴图，可选 Word 和 Excel 连拍取证",
                 47,
                 73,
                 14,
@@ -435,7 +435,7 @@ pub fn show(options: Options, payload: &Payload<'_>) -> io::Result<()> {
         let hwnd = CreateWindowExW(
             0,
             class.lpszClassName,
-            w!("SnapMatrix v0.2.0 安装向导"),
+            w!("SnapMatrix v0.3.0 安装向导"),
             style,
             (area.left + area.right - width) / 2,
             (area.top + area.bottom - height) / 2,
@@ -450,6 +450,7 @@ pub fn show(options: Options, payload: &Payload<'_>) -> io::Result<()> {
         let result = if hwnd.is_null() {
             Err(io::Error::last_os_error())
         } else {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(hwnd, 0x11);
             let result = controls(hwnd, &options).and_then(|()| {
                 face = layout(hwnd, face);
                 message_loop(hwnd, &mut face, options, payload)

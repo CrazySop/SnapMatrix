@@ -12,7 +12,168 @@ use snap_types::{
     PageOrientation, WordLayoutRule,
 };
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ui {
+    pub theme: Theme,
+    pub history: bool,
+    pub drag_card: bool,
+    pub save_directory: PathBuf,
+}
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            theme: Theme::System,
+            history: true,
+            drag_card: false,
+            save_directory: PathBuf::new(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinPrefs {
+    pub border: bool,
+    pub opacity: u8,
+    pub zoom: u16,
+}
+impl Default for PinPrefs {
+    fn default() -> Self {
+        Self {
+            border: true,
+            opacity: 100,
+            zoom: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CapturePrefs {
+    pub rgb: bool,
+    pub repeat: bool,
+    pub stroke: u8,
+    pub color: u32,
+    #[serde(with = "MonitorScopeDef")]
+    pub scope: MonitorScope,
+}
+impl Default for CapturePrefs {
+    fn default() -> Self {
+        Self {
+            rgb: false,
+            repeat: false,
+            stroke: 2,
+            color: 0xe53232,
+            scope: MonitorScope::CursorMonitor,
+        }
+    }
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Targets {
+    pub word: Option<PathBuf>,
+    pub excel: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Action {
+    Capture,
+    Window,
+    Pin,
+    Fullscreen,
+    Launcher,
+    RestorePins,
+    Profile(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub action: Action,
+    pub key: Option<String>,
+}
+
+pub fn bindings_v2() -> Vec<Binding> {
+    use Action::{Capture, Fullscreen, Launcher, Pin, RestorePins, Window};
+    [
+        (Capture, "F1"),
+        (Window, "F2"),
+        (Pin, "F3"),
+        (Fullscreen, "F4"),
+        (Launcher, "Ctrl+Alt+S"),
+        (RestorePins, "Ctrl+Alt+P"),
+    ]
+    .into_iter()
+    .map(|(action, key)| Binding {
+        action,
+        key: Some(key.into()),
+    })
+    .collect()
+}
+
+pub fn binding_issues(bindings: &[Binding]) -> Vec<(usize, String)> {
+    let mut seen = std::collections::HashMap::new();
+    let mut issues = Vec::new();
+    for (i, b) in bindings.iter().enumerate() {
+        let Some(key) = &b.key else { continue };
+        match snap_capture::parse_hotkey(key) {
+            Err(_) => issues.push((i, format!("{key} 无效"))),
+            Ok((_, 0x7b)) => issues.push((i, "F12 是系统保留键".into())),
+            Ok(hotkey) => {
+                if let Some(other) = seen.insert(hotkey, i) {
+                    issues.push((i, format!("{key} 与第 {} 行冲突", other + 1)));
+                }
+            }
+        }
+    }
+    issues
+}
+
+fn import_bindings(profiles: &[ProfileDto]) -> Vec<Binding> {
+    let mut legacy = Vec::new();
+    let mut used = HashSet::new();
+    for p in profiles {
+        let Ok(hotkey) = snap_capture::parse_hotkey(&p.hotkey) else {
+            continue;
+        };
+        if p.profile_id == "clipboard"
+            && hotkey == (Default::default(), 0x70)
+            && p.mode == CaptureMode::RegionInteractive
+            && p.copy_to_clipboard
+            && p.file_sink.is_none()
+            && p.word_sink.is_none()
+            && p.excel_sink.is_none()
+        {
+            continue;
+        }
+        used.insert(hotkey);
+        legacy.push(Binding {
+            action: Action::Profile(p.profile_id.clone()),
+            key: (hotkey.1 != 0x7b).then(|| p.hotkey.clone()),
+        });
+    }
+    let mut defaults = bindings_v2();
+    for b in &mut defaults {
+        if b.key
+            .as_deref()
+            .and_then(|s| snap_capture::parse_hotkey(s).ok())
+            .is_some_and(|k| used.contains(&k))
+        {
+            b.key = None;
+        }
+    }
+    defaults.extend(legacy);
+    defaults
+}
 
 /// Resolve paths relative to the application, never the shortcut's working directory.
 pub fn resolve_default_paths() -> io::Result<(PathBuf, PathBuf)> {
@@ -116,6 +277,18 @@ pub struct SnapMatrixConfig {
     #[serde(default)]
     pub image_optimization: ImageOptimizationDto,
     pub profiles: Vec<ProfileDto>,
+    #[serde(default)]
+    pub ui: Ui,
+    #[serde(default = "bindings_v2")]
+    pub bindings: Vec<Binding>,
+    #[serde(default)]
+    pub capture: CapturePrefs,
+    #[serde(default)]
+    pub pin: PinPrefs,
+    #[serde(default)]
+    pub recording: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub office_targets: Targets,
 }
 
 fn enabled() -> bool {
@@ -425,6 +598,27 @@ impl SnapMatrixConfig {
         if self.image_optimization.max_long_edge_px == Some(0) {
             return Err("max_long_edge_px must be positive or null".into());
         }
+        if !(10..=800).contains(&self.pin.zoom)
+            || !(20..=100).contains(&self.pin.opacity)
+            || !(1..=32).contains(&self.capture.stroke)
+        {
+            return Err("贴图比例、透明度或线宽超出范围".into());
+        }
+        if self.capture.color > 0xffffff {
+            return Err("标注颜色应为 #RRGGBB".into());
+        }
+        if let Some((_, reason)) = binding_issues(&self.bindings).into_iter().next() {
+            return Err(reason);
+        }
+        let mut actions = HashSet::new();
+        for binding in &self.bindings {
+            if !actions.insert(&binding.action) {
+                return Err("duplicate action".into());
+            }
+            if let Action::Profile(id) = &binding.action {
+                self.profile(id)?;
+            }
+        }
         let mut ids = HashSet::new();
         let mut hotkeys = HashSet::new();
         for dto in &self.profiles {
@@ -458,7 +652,7 @@ impl SnapMatrixConfig {
         self.profile(&self.active_profile_id)
     }
 
-    /// The pill can display both sinks even when the active profile is clipboard-only.
+    /// Progress and preview can use both sinks even on a clipboard-only profile.
     /// Only borrow a missing layout if the session has a single unambiguous choice.
     pub fn session_layout(&self) -> Result<OutputProfile, String> {
         let mut active = self.active_profile()?;
@@ -478,22 +672,58 @@ impl SnapMatrixConfig {
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
-        let config: Self = serde_json::from_slice(&fs::read(path)?)?;
+        Self::from_bytes(&fs::read(path)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let mut config: Self = serde_json::from_slice(bytes)?;
+        if config.schema_version == 1 {
+            config.bindings = import_bindings(&config.profiles);
+            config.schema_version = SCHEMA_VERSION;
+        }
         config.validate().map_err(io::Error::other)?;
         Ok(config)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         self.validate().map_err(io::Error::other)?;
-        save_json_atomic(path, self)
+        if path.try_exists()? {
+            let bytes = fs::read(path)?;
+            if let Ok(old) = serde_json::from_slice::<Self>(&bytes) {
+                if old.schema_version == 1 {
+                    Self::from_bytes(&bytes)?;
+                    let backup = path.with_extension("v1.bak");
+                    match File::create_new(&backup) {
+                        Ok(mut out) => {
+                            out.write_all(&bytes)?;
+                            out.sync_all()?;
+                        }
+                        Err(e)
+                            if e.kind() == io::ErrorKind::AlreadyExists
+                                && fs::read(backup)? == bytes => {}
+                        Err(e) => return Err(e),
+                    }
+                } else if old.schema_version != SCHEMA_VERSION {
+                    return Err(io::Error::other("unsupported schema version"));
+                }
+            }
+        }
+        save_json_atomic(path, self)?;
+        if Self::load(path)? != *self {
+            return Err(io::Error::other("配置回读不一致"));
+        }
+        Ok(())
     }
 }
 
 // Create exclusively beside the destination, so a failed write or rename
 // cannot truncate the previous state, even during a concurrent read.
 pub(crate) fn save_json_atomic(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    write_atomic(path, &serde_json::to_vec_pretty(value)?)
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let bytes = serde_json::to_vec_pretty(value)?;
     let (temp, mut file) = loop {
         let id = SERIAL.fetch_add(1, Ordering::Relaxed);
         let temp = path.with_file_name(format!(".snapmatrix-{}-{id}.tmp", std::process::id()));
@@ -504,7 +734,7 @@ pub(crate) fn save_json_atomic(path: &Path, value: &impl Serialize) -> io::Resul
         }
     };
     let result = (|| {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, path)
@@ -575,8 +805,79 @@ pub fn default_industrial_config(base_output_dir: &Path) -> SnapMatrixConfig {
         schema_version: SCHEMA_VERSION,
         active_profile_id: clipboard.profile_id.clone(),
         destroy_webview_on_studio_close: true,
-        show_cursor_pill: true,
+        show_cursor_pill: false,
+        ui: Ui {
+            save_directory: base_output_dir.to_owned(),
+            ..Ui::default()
+        },
+        capture: CapturePrefs::default(),
+        bindings: bindings_v2(),
+        pin: PinPrefs::default(),
+        recording: Default::default(),
+        office_targets: Targets::default(),
         image_optimization: ImageOptimizationDto::default(),
         profiles: vec![clipboard, archive, word, excel, repeat],
+    }
+}
+
+#[cfg(test)]
+mod migration {
+    use super::*;
+    #[test]
+    fn v1_preserves_user_sinks_and_backs_up_verbatim_only_on_apply() {
+        let path = std::env::temp_dir().join(format!("v1-{}.json", std::process::id()));
+        let mut old = default_industrial_config(Path::new("证据"));
+        old.show_cursor_pill = true;
+        old.schema_version = 1;
+        old.profiles[1].hotkey = "F2".into();
+        let mut json = serde_json::to_value(&old).unwrap();
+        for field in [
+            "ui",
+            "bindings",
+            "capture",
+            "pin",
+            "recording",
+            "office_targets",
+        ] {
+            json.as_object_mut().unwrap().remove(field);
+        }
+        let bytes = serde_json::to_vec(&json).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut v2 = SnapMatrixConfig::load(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(v2.profiles, old.profiles);
+        assert_eq!(v2.bindings[1].key, None);
+        assert_eq!(v2.bindings[6].key.as_deref(), Some("F2"));
+        assert_eq!(v2.bindings[6].action, Action::Profile("window".into()));
+        v2.save(&path).unwrap();
+        v2.ui.drag_card = true;
+        v2.save(&path).unwrap();
+        assert_eq!(SnapMatrixConfig::load(&path).unwrap(), v2);
+        let backup = path.with_extension("v1.bak");
+        assert_eq!(fs::read(&backup).unwrap(), bytes);
+        fs::remove_file(backup).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn hotkey_table_normalizes_aliases_and_reserves_f12() {
+        let mut rows = bindings_v2();
+        assert_eq!(
+            rows.iter()
+                .filter_map(|b| b.key.as_deref())
+                .collect::<Vec<_>>(),
+            ["F1", "F2", "F3", "F4", "Ctrl+Alt+S", "Ctrl+Alt+P"]
+        );
+        assert!(binding_issues(&rows).is_empty());
+        rows[1].key = Some("Alt + control + s".into());
+        rows[2].key = Some("F12".into());
+        rows[3].key = None;
+        assert_eq!(
+            binding_issues(&rows)
+                .iter()
+                .map(|r| r.0)
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
     }
 }

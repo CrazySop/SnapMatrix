@@ -107,7 +107,7 @@ pub fn register(options: &Options, kib: u32) -> io::Result<()> {
     let dir = &options.dir;
     let app = Key::create(APPS)?;
     app.set_string(w!("DisplayName"), "SnapMatrix")?;
-    app.set_string(w!("DisplayVersion"), "0.2.0")?;
+    app.set_string(w!("DisplayVersion"), "0.3.0")?;
     app.set_string(w!("Publisher"), "SnapMatrix")?;
     app.set_string(w!("InstallLocation"), &dir.to_string_lossy())?;
     app.set_string(w!("DisplayIcon"), &dir.join(MAIN).to_string_lossy())?;
@@ -121,7 +121,7 @@ pub fn register(options: &Options, kib: u32) -> io::Result<()> {
     if options.autostart {
         Key::create(RUN)?.set_string(
             w!("SnapMatrix"),
-            &format!("\"{}\"", dir.join(MAIN).display()),
+            &format!("\"{}\" --gui-daemon", dir.join(MAIN).display()),
         )
     } else {
         clear_autostart()
