@@ -1,0 +1,454 @@
+//! Editable JSON configuration and conversion at the frozen snap-types boundary.
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use snap_types::{
+    AnchorMode, CaptureMode, CellCoord, CompanionCellRule, ConflictPolicy, ExcelLayoutRule,
+    ExcelStepPolicy, FileNamingRule, MonitorScope, OfficeRoutePolicy, OutputProfile,
+    PageOrientation, WordLayoutRule,
+};
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapMatrixConfig {
+    pub schema_version: u32,
+    pub active_profile_id: String,
+    #[serde(default = "enabled")]
+    pub destroy_webview_on_studio_close: bool,
+    #[serde(default = "enabled")]
+    pub show_cursor_pill: bool,
+    pub profiles: Vec<ProfileDto>,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+// Serde remote derives keep the shared enums exhaustive without changing snap-types.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "MonitorScope")]
+enum MonitorScopeDef {
+    CursorMonitor,
+    PrimaryMonitor,
+    AllVirtualDesktop,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "CaptureMode")]
+enum CaptureModeDef {
+    RegionInteractive,
+    RepeatLastRegion,
+    ActiveWindowShadowless,
+    WindowOrControlPicker,
+    FullScreen(#[serde(with = "MonitorScopeDef")] MonitorScope),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ConflictPolicy")]
+enum ConflictDef {
+    AutoIncrement,
+    OverwriteTarget,
+    TimestampSuffix,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PageOrientation")]
+enum OrientationDef {
+    PortraitA4,
+    LandscapeA4,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "OfficeRoutePolicy")]
+enum RouteDef {
+    AutoDualProbeRot,
+    OfflineOoxmlOnly,
+    LiveComOnly,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AnchorMode")]
+enum AnchorDef {
+    TwoCellMoveAndSize,
+    OneCellMoveOnly,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ExcelStepPolicy")]
+enum StepDef {
+    Down {
+        row_step: u32,
+    },
+    Right {
+        col_step: u32,
+    },
+    Grid {
+        grid_cols: u32,
+        row_step: u32,
+        col_step: u32,
+    },
+}
+
+// These records map field-for-field in both directions. Excel's A1 conversion is separate.
+macro_rules! record_dto {
+    ($dto:ident, $rule:ident { $($(#[$attr:meta])* $field:ident: $ty:ty,)* }) => {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        pub struct $dto {
+            $($(#[$attr])* pub $field: $ty,)*
+        }
+        impl From<$rule> for $dto {
+            fn from(rule: $rule) -> Self {
+                let $rule { $($field,)* } = rule;
+                Self { $($field,)* }
+            }
+        }
+        impl From<$dto> for $rule {
+            fn from(dto: $dto) -> Self {
+                Self { $($field: dto.$field,)* }
+            }
+        }
+    };
+}
+
+record_dto!(
+    FileDto,
+    FileNamingRule {
+        target_dir: PathBuf,
+        project_prefix: String,
+        pattern: String,
+        seq_start: u32,
+        seq_padding: u8,
+        #[serde(with = "ConflictDef")]
+        conflict: ConflictPolicy,
+    }
+);
+
+record_dto!(WordDto, WordLayoutRule {
+    docx_path: PathBuf,
+    grid_rows_per_page: u8,
+    grid_cols_per_page: u8,
+    #[serde(with = "OrientationDef")]
+    orientation: PageOrientation,
+    page_margins_mm: (f32, f32, f32, f32),
+    cell_padding_mm: f32,
+    caption_template: Option<String>,
+    #[serde(with = "RouteDef")]
+    route_policy: OfficeRoutePolicy,
+});
+
+record_dto!(
+    CompanionDto,
+    CompanionCellRule {
+        row_offset: i32,
+        col_offset: i32,
+        value_template: String,
+    }
+);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExcelDto {
+    pub xlsx_path: PathBuf,
+    pub sheet_name_template: String,
+    pub max_images_per_sheet: u32,
+    pub start_cell: String,
+    #[serde(with = "StepDef")]
+    pub step_policy: ExcelStepPolicy,
+    pub cell_span: (u16, u16),
+    pub inner_margin_px: u8,
+    #[serde(with = "AnchorDef")]
+    pub anchor_mode: AnchorMode,
+    pub companion_writes: Vec<CompanionDto>,
+    #[serde(with = "RouteDef")]
+    pub route_policy: OfficeRoutePolicy,
+}
+
+impl From<ExcelLayoutRule> for ExcelDto {
+    fn from(rule: ExcelLayoutRule) -> Self {
+        Self {
+            xlsx_path: rule.xlsx_path,
+            sheet_name_template: rule.sheet_name_template,
+            max_images_per_sheet: rule.max_images_per_sheet,
+            start_cell: rule.start_cell.to_a1(),
+            step_policy: rule.step_policy,
+            cell_span: rule.cell_span,
+            inner_margin_px: rule.inner_margin_px,
+            anchor_mode: rule.anchor_mode,
+            companion_writes: rule.companion_writes.into_iter().map(Into::into).collect(),
+            route_policy: rule.route_policy,
+        }
+    }
+}
+
+impl TryFrom<ExcelDto> for ExcelLayoutRule {
+    type Error = String;
+
+    fn try_from(dto: ExcelDto) -> Result<Self, String> {
+        let cell = CellCoord::parse_a1(&dto.start_cell).map_err(|e| e.to_string())?;
+        if !cell.to_a1().eq_ignore_ascii_case(dto.start_cell.trim()) {
+            return Err(format!("invalid Excel cell reference: {}", dto.start_cell));
+        }
+        if dto.sheet_name_template.trim().is_empty() {
+            return Err("empty sheet_name_template".into());
+        }
+        if dto.max_images_per_sheet == 0 {
+            return Err("max_images_per_sheet must be positive".into());
+        }
+        let (rows, cols) = dto.cell_span;
+        if rows == 0 || cols == 0 {
+            return Err("cell_span dimensions must be positive".into());
+        }
+        // Bound both axes before calling the shared u32 slot arithmetic. The final
+        // partial grid row may not contain the rightmost occupied column.
+        let last = dto.max_images_per_sheet - 1;
+        let (down, right) = match dto.step_policy {
+            ExcelStepPolicy::Down { row_step } if row_step > 0 => {
+                (u64::from(last) * u64::from(row_step), 0)
+            }
+            ExcelStepPolicy::Right { col_step } if col_step > 0 => {
+                (0, u64::from(last) * u64::from(col_step))
+            }
+            ExcelStepPolicy::Grid {
+                grid_cols,
+                row_step,
+                col_step,
+            } if grid_cols > 0 && row_step > 0 && col_step > 0 => (
+                u64::from(last / grid_cols) * u64::from(row_step),
+                u64::from(last.min(grid_cols - 1)) * u64::from(col_step),
+            ),
+            _ => return Err("Excel steps and grid_cols must be positive".into()),
+        };
+        if down + u64::from(cell.row) + u64::from(rows) > 1_048_576
+            || right + u64::from(cell.col) + u64::from(cols) > 16_384
+        {
+            return Err("Excel layout exceeds worksheet bounds".into());
+        }
+        Ok(Self {
+            xlsx_path: dto.xlsx_path,
+            sheet_name_template: dto.sheet_name_template,
+            max_images_per_sheet: dto.max_images_per_sheet,
+            start_cell: cell,
+            step_policy: dto.step_policy,
+            cell_span: dto.cell_span,
+            inner_margin_px: dto.inner_margin_px,
+            anchor_mode: dto.anchor_mode,
+            companion_writes: dto.companion_writes.into_iter().map(Into::into).collect(),
+            route_policy: dto.route_policy,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileDto {
+    pub profile_id: String,
+    pub hotkey: String,
+    #[serde(with = "CaptureModeDef")]
+    pub mode: CaptureMode,
+    pub copy_to_clipboard: bool,
+    pub file_sink: Option<FileDto>,
+    pub word_sink: Option<WordDto>,
+    pub excel_sink: Option<ExcelDto>,
+}
+
+impl From<OutputProfile> for ProfileDto {
+    fn from(profile: OutputProfile) -> Self {
+        Self {
+            profile_id: profile.profile_id,
+            hotkey: profile.hotkey,
+            mode: profile.mode,
+            copy_to_clipboard: profile.copy_to_clipboard,
+            file_sink: profile.file_sink.map(Into::into),
+            word_sink: profile.word_sink.map(Into::into),
+            excel_sink: profile.excel_sink.map(Into::into),
+        }
+    }
+}
+
+impl TryFrom<&ProfileDto> for OutputProfile {
+    type Error = String;
+
+    fn try_from(profile: &ProfileDto) -> Result<Self, String> {
+        if profile.profile_id.trim().is_empty() || profile.hotkey.trim().is_empty() {
+            return Err("profile_id and hotkey are required".into());
+        }
+        if let Some(file) = &profile.file_sink {
+            if file.pattern.trim().is_empty() {
+                return Err("empty file pattern".into());
+            }
+        }
+        if let Some(word) = &profile.word_sink {
+            if word.grid_rows_per_page == 0 || word.grid_cols_per_page == 0 {
+                return Err("Word grid dimensions must be positive".into());
+            }
+        }
+        Ok(Self {
+            profile_id: profile.profile_id.clone(),
+            hotkey: profile.hotkey.clone(),
+            mode: profile.mode,
+            copy_to_clipboard: profile.copy_to_clipboard,
+            file_sink: profile.file_sink.clone().map(Into::into),
+            word_sink: profile.word_sink.clone().map(Into::into),
+            excel_sink: profile
+                .excel_sink
+                .clone()
+                .map(TryInto::try_into)
+                .transpose()?,
+        })
+    }
+}
+
+impl SnapMatrixConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported schema version {}",
+                self.schema_version
+            ));
+        }
+        let mut ids = HashSet::new();
+        let mut hotkeys = HashSet::new();
+        for dto in &self.profiles {
+            OutputProfile::try_from(dto).map_err(|e| format!("{}: {e}", dto.profile_id))?;
+            if !ids.insert(dto.profile_id.as_str()) {
+                return Err(format!("duplicate profile ID: {}", dto.profile_id));
+            }
+            let mut keys: Vec<_> = dto
+                .hotkey
+                .split('+')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
+            if keys.iter().any(String::is_empty) {
+                return Err(format!("invalid hotkey: {}", dto.hotkey));
+            }
+            keys.sort_unstable();
+            if !hotkeys.insert(keys) {
+                return Err(format!("duplicate hotkey: {}", dto.hotkey));
+            }
+        }
+        if !ids.contains(self.active_profile_id.as_str()) {
+            return Err(format!(
+                "unknown active profile: {}",
+                self.active_profile_id
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn profile(&self, id: &str) -> Result<OutputProfile, String> {
+        self.profiles
+            .iter()
+            .find(|p| p.profile_id == id)
+            .ok_or_else(|| format!("unknown profile: {id}"))?
+            .try_into()
+    }
+
+    pub fn active_profile(&self) -> Result<OutputProfile, String> {
+        self.profile(&self.active_profile_id)
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let config: Self = serde_json::from_slice(&fs::read(path)?)?;
+        config.validate().map_err(io::Error::other)?;
+        Ok(config)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        self.validate().map_err(io::Error::other)?;
+        save_json_atomic(path, self)
+    }
+}
+
+// Create exclusively beside the destination, so a failed write or rename
+// cannot truncate the previous state, even during a concurrent read.
+pub(crate) fn save_json_atomic(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let (temp, mut file) = loop {
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".snapmatrix-{}-{id}.tmp", std::process::id()));
+        match File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+pub fn default_industrial_config(base_output_dir: &Path) -> SnapMatrixConfig {
+    let workflow = |id: &str, key: &str, mode: CaptureMode| ProfileDto {
+        profile_id: id.into(),
+        hotkey: key.into(),
+        mode,
+        copy_to_clipboard: false,
+        file_sink: Some(FileDto {
+            target_dir: base_output_dir.to_owned(),
+            project_prefix: id.into(),
+            pattern: "{proj}_{seq:04d}.png".into(),
+            seq_start: 1,
+            seq_padding: 4,
+            conflict: ConflictPolicy::AutoIncrement,
+        }),
+        word_sink: None,
+        excel_sink: None,
+    };
+    let clipboard = ProfileDto {
+        copy_to_clipboard: true,
+        file_sink: None,
+        ..workflow("clipboard", "F1", CaptureMode::RegionInteractive)
+    };
+    let archive = workflow("window", "Alt+PrtSc", CaptureMode::ActiveWindowShadowless);
+    let mut word = workflow("word", "Ctrl+Shift+W", CaptureMode::RegionInteractive);
+    word.word_sink = Some(WordDto {
+        docx_path: base_output_dir.join("report.docx"),
+        grid_rows_per_page: 2,
+        grid_cols_per_page: 2,
+        orientation: PageOrientation::PortraitA4,
+        page_margins_mm: (15.0, 15.0, 15.0, 15.0),
+        cell_padding_mm: 2.0,
+        caption_template: Some("{proj} • {seq}".into()),
+        route_policy: OfficeRoutePolicy::AutoDualProbeRot,
+    });
+    let mut excel = workflow("excel", "Ctrl+Shift+E", CaptureMode::RegionInteractive);
+    excel.excel_sink = Some(ExcelDto {
+        xlsx_path: base_output_dir.join("ledger.xlsx"),
+        sheet_name_template: "测试截图_{sheet_seq:02d}".into(),
+        max_images_per_sheet: 8,
+        start_cell: "B2".into(),
+        step_policy: ExcelStepPolicy::Grid {
+            grid_cols: 2,
+            row_step: 5,
+            col_step: 4,
+        },
+        cell_span: (4, 3),
+        inner_margin_px: 4,
+        anchor_mode: AnchorMode::TwoCellMoveAndSize,
+        companion_writes: vec![CompanionDto {
+            row_offset: 4,
+            col_offset: 0,
+            value_template: "{seq}".into(),
+        }],
+        route_policy: OfficeRoutePolicy::AutoDualProbeRot,
+    });
+    let repeat = workflow("repeat", "Ctrl+Shift+R", CaptureMode::RepeatLastRegion);
+    SnapMatrixConfig {
+        schema_version: SCHEMA_VERSION,
+        active_profile_id: clipboard.profile_id.clone(),
+        destroy_webview_on_studio_close: true,
+        show_cursor_pill: true,
+        profiles: vec![clipboard, archive, word, excel, repeat],
+    }
+}
