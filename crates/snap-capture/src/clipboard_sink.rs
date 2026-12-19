@@ -36,11 +36,53 @@ pub fn build_dibv5_bytes(frame: &RgbaFrame) -> Vec<u8> {
     bytes
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageEncodeOptions {
+    pub strip_opaque_alpha_rgb24: bool,
+    pub max_long_edge_px: Option<u32>,
+}
+
+impl Default for ImageEncodeOptions {
+    fn default() -> Self {
+        Self {
+            strip_opaque_alpha_rgb24: true,
+            max_long_edge_px: None,
+        }
+    }
+}
+
+/// Always emit RGBA8, including for fully opaque clipboard images.
 pub fn encode_png_bytes(frame: &RgbaFrame) -> Result<Vec<u8>, SnapError> {
     frame.validate()?;
+    encode_png(frame, png::ColorType::Rgba, &frame.pixels)
+}
+
+/// Return the exact resampled frame alongside its PNG for downstream layout.
+pub fn encode_png_optimized(
+    frame: &RgbaFrame,
+    opts: ImageEncodeOptions,
+) -> Result<(Vec<u8>, RgbaFrame), SnapError> {
+    let out = frame.downscale_to_max_edge(opts.max_long_edge_px.unwrap_or(u32::MAX))?;
+    let bytes = if opts.strip_opaque_alpha_rgb24 && out.is_fully_opaque() {
+        let mut rgb = Vec::with_capacity(out.pixels.len() / 4 * 3);
+        for pixel in out.pixels.chunks_exact(4) {
+            rgb.extend_from_slice(&pixel[..3]);
+        }
+        encode_png(&out, png::ColorType::Rgb, &rgb)?
+    } else {
+        encode_png_bytes(&out)?
+    };
+    Ok((bytes, out))
+}
+
+fn encode_png(
+    frame: &RgbaFrame,
+    color: png::ColorType,
+    pixels: &[u8],
+) -> Result<Vec<u8>, SnapError> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, frame.width, frame.height);
-    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_color(color);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
     encoder.set_pixel_dims(Some(png::PixelDimensions {
@@ -50,7 +92,7 @@ pub fn encode_png_bytes(frame: &RgbaFrame) -> Result<Vec<u8>, SnapError> {
     }));
     let io_error = |e: png::EncodingError| SnapError::IoError(e.to_string());
     let mut writer = encoder.write_header().map_err(io_error)?;
-    writer.write_image_data(&frame.pixels).map_err(io_error)?;
+    writer.write_image_data(pixels).map_err(io_error)?;
     writer.finish().map_err(io_error)?;
     Ok(bytes)
 }
@@ -348,11 +390,76 @@ mod tests {
     }
 
     #[test]
+    fn optimized_rgb24_is_smaller_and_preserves_pixels_and_resolution() {
+        let pixels = (0..128_u32)
+            .flat_map(|y| {
+                (0..256_u32).flat_map(move |x| [x as u8, (y * 2) as u8, (x * y + x / 3) as u8, 255])
+            })
+            .collect();
+        let original = RgbaFrame::new(256, 128, 96, 144, pixels).unwrap();
+        let rgba = encode_png_bytes(&original).unwrap();
+        let (bytes, out) = encode_png_optimized(&original, ImageEncodeOptions::default()).unwrap();
+        assert_eq!(out, original);
+        assert!(
+            bytes.len() < rgba.len(),
+            "{} vs {}",
+            bytes.len(),
+            rgba.len()
+        );
+        let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
+        let dims = reader.info().pixel_dims.unwrap();
+        assert_eq!(
+            (dims.xppu, dims.yppu, dims.unit),
+            (3780, 5669, png::Unit::Meter)
+        );
+        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut decoded).unwrap();
+        assert_eq!(
+            (info.color_type, info.bit_depth),
+            (png::ColorType::Rgb, png::BitDepth::Eight)
+        );
+        assert_eq!((info.width, info.height), (256, 128));
+        assert_eq!(info.buffer_size(), 256 * 128 * 3);
+        for (rgb, pixel) in decoded.chunks_exact(3).zip(original.pixels.chunks_exact(4)) {
+            assert_eq!(rgb, &pixel[..3]);
+        }
+        let opts = ImageEncodeOptions {
+            strip_opaque_alpha_rgb24: false,
+            max_long_edge_px: None,
+        };
+        assert_eq!(encode_png_optimized(&original, opts).unwrap().0, rgba);
+    }
+
+    #[test]
+    fn optimized_png_keeps_partial_alpha_and_encodes_actual_scaled_dimensions() {
+        for limit in [None, Some(1)] {
+            let opts = ImageEncodeOptions {
+                max_long_edge_px: limit,
+                ..Default::default()
+            };
+            let (bytes, out) = encode_png_optimized(&frame(), opts).unwrap();
+            assert_eq!((out.width, out.height), (1, limit.unwrap_or(2)));
+            let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().unwrap();
+            let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut decoded).unwrap();
+            assert_eq!((info.width, info.height), (out.width, out.height));
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(decoded, out.pixels);
+        }
+        let opts = ImageEncodeOptions {
+            max_long_edge_px: Some(0),
+            ..Default::default()
+        };
+        assert!(encode_png_optimized(&frame(), opts).is_err());
+    }
+
+    #[test]
     fn encoders_reject_invalid_pixel_buffers() {
         let mut f = frame();
         f.width = 2;
         assert!(build_dibv5_bytes(&f).is_empty());
         assert!(encode_png_bytes(&f).is_err());
+        assert!(encode_png_optimized(&f, ImageEncodeOptions::default()).is_err());
     }
 
     #[test]

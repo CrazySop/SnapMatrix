@@ -39,6 +39,13 @@ impl ScreenRect {
             && self.bottom() >= other.bottom()
     }
 
+    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let width = self.right().min(other.right()) - i64::from(x);
+        let height = self.bottom().min(other.bottom()) - i64::from(y);
+        (width > 0 && height > 0).then(|| Self::new(x, y, width as u32, height as u32))
+    }
+
     pub(crate) fn validate(self) -> Result<(), SnapError> {
         if self.width == 0
             || self.height == 0
@@ -165,6 +172,11 @@ impl RegionSelection {
 
     pub fn rect(&self) -> ScreenRect {
         self.rect
+    }
+
+    /// Move by one physical pixel along each requested direction.
+    pub fn nudge_1px(&mut self, dx: i32, dy: i32) {
+        self.nudge_move(dx.signum(), dy.signum());
     }
 
     /// Deltas are physical pixels even on scaled monitors.
