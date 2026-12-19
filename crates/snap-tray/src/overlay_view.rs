@@ -375,14 +375,16 @@ impl Overlay {
                             } else {
                                 v.y + px(6, s)
                             };
+                            let tw = p.measure_width(&label, px(12, s), true, true);
                             let badge = R::new(
                                 v.x,
                                 y,
-                                px(label.chars().count() as i32 * 8 + 16, s),
-                                px(24, s),
+                                (tw + px(20, s)).max(px(64, s)),
+                                px(26, s),
                             )
                             .clamp_to(canvas);
                             p.fill(badge, px(6, s), t.surface);
+                            p.border(badge, px(6, s), t.stroke);
                             p.text(badge, &label, px(12, s), t.text, true, true, true);
                         }
                     }
@@ -436,7 +438,7 @@ impl Overlay {
             .target()
             .map_or_else(|| "—".into(), |r| format!("{} × {} px", r.w, r.h));
         self.chrome.hud.layer(r, t, s, false, 255, |p| {
-            p.panel(R::new(0, 0, 184, 192), 10, false);
+            p.panel(R::new(0, 0, 204, 200), 10, false);
             let pad = px(18, s);
             let y0 = (px(124, s) - 108) / 2;
             p.transform(1., (pad + (r.w - 108) / 2, pad + y0));
@@ -455,27 +457,27 @@ impl Overlay {
             p.border(R::new(47, 47, 14, 14), 0, 0x000000);
             p.border(R::new(48, 48, 12, 12), 0, 0xffffff);
             p.transform(s, (pad, pad));
-            for (i, label) in [format!("({x}, {y})"), size.clone(), label.clone()]
+            for (i, line_txt) in [format!("({x}, {y})"), size.clone(), label.clone()]
                 .iter()
                 .enumerate()
             {
                 p.text(
                     R::new(
-                        if i == 2 { 26 } else { 6 },
-                        121 + 21 * i as i32,
-                        if i == 2 { 150 } else { 172 },
-                        20,
+                        if i == 2 { 30 } else { 8 },
+                        123 + 23 * i as i32,
+                        if i == 2 { 164 } else { 188 },
+                        22,
                     ),
-                    label,
-                    13,
+                    line_txt,
+                    12,
                     t.text,
                     true,
                     false,
                     true,
                 )
             }
-            p.fill(R::new(10, 166, 15, 15), 3, c);
-            p.border(R::new(10, 166, 15, 15), 3, t.stroke);
+            p.fill(R::new(12, 172, 15, 15), 3, c);
+            p.border(R::new(12, 172, 15, 15), 3, t.stroke);
             Ok(())
         })
     }

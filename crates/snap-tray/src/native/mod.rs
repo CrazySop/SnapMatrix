@@ -367,17 +367,19 @@ impl Window {
                 wm::WS_CAPTION | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX,
             )
         };
+        let want_cw = px(width, s);
+        let want_ch = px(height, s);
         let mut outer = RECT {
-            right: px(width, s),
-            bottom: px(height, s),
+            right: want_cw,
+            bottom: want_ch,
             ..Default::default()
         };
         unsafe {
             dpi::AdjustWindowRectExForDpi(&mut outer, style, 0, 0, px(96, s) as u32);
         }
-        let w = (outer.right - outer.left).min(area.w);
-        let h = (outer.bottom - outer.top).min(area.h);
-        Self::create(
+        let mut w = (outer.right - outer.left).min(area.w);
+        let mut h = (outer.bottom - outer.top).min(area.h);
+        let win = Self::create(
             class,
             title,
             0,
@@ -388,7 +390,27 @@ impl Window {
                 w,
                 h,
             ),
-        )
+        )?;
+        // Guarantee exact client pixel area despite DWM DPI border rounding.
+        let actual = client(win.hwnd);
+        let dw = (want_cw - actual.w).max(0);
+        let dh = (want_ch - actual.h).max(0);
+        if (dw > 0 || dh > 0) && w + dw <= area.w && h + dh <= area.h {
+            w += dw;
+            h += dh;
+            unsafe {
+                wm::SetWindowPos(
+                    win.hwnd,
+                    null_mut(),
+                    area.x + (area.w - w) / 2,
+                    area.y + (area.h - h) / if settings { 2 } else { 3 },
+                    w,
+                    h,
+                    wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+                );
+            }
+        }
+        Ok(win)
     }
     pub fn canvas(r: R) -> io::Result<Self> {
         Self::create(
@@ -602,7 +624,7 @@ pub fn save_as(hwnd: HWND, frame: &snap_capture::RgbaFrame, dir: &Path) -> io::R
     Ok(true)
 }
 
-pub struct Edit(pub HWND);
+pub struct Edit(pub HWND, g::HFONT);
 impl Edit {
     pub fn new(owner: HWND, r: R, initial: &str, multi: bool) -> io::Result<Self> {
         unsafe {
@@ -630,15 +652,32 @@ impl Edit {
             if h.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            wm::SendMessageW(
-                h,
-                wm::WM_SETFONT,
-                g::GetStockObject(g::DEFAULT_GUI_FONT) as usize,
+            let s = scale(owner);
+            let font = g::CreateFontW(
+                -px(14, s),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
                 1,
+                0,
+                0,
+                5,
+                0,
+                w!("Microsoft YaHei UI"),
             );
+            let use_font = if font.is_null() {
+                g::GetStockObject(g::DEFAULT_GUI_FONT)
+            } else {
+                font
+            };
+            wm::SendMessageW(h, wm::WM_SETFONT, use_font as usize, 1);
             wm::SendMessageW(h, 0xb1, 0, -1);
             kb::SetFocus(h);
-            Ok(Self(h))
+            Ok(Self(h, font))
         }
     }
     pub fn value(&self) -> String {
@@ -653,6 +692,9 @@ impl Drop for Edit {
     fn drop(&mut self) {
         unsafe {
             wm::DestroyWindow(self.0);
+            if !self.1.is_null() {
+                g::DeleteObject(self.1);
+            }
         }
     }
 }

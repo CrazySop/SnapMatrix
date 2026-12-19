@@ -118,7 +118,7 @@ struct Factories {
 #[derive(Clone, Copy, PartialEq)]
 struct Font {
     size: i32,
-    center: bool,
+    align: u8,
     bold: bool,
     family: u8,
 }
@@ -184,13 +184,21 @@ impl Factories {
                 k.size as f32,
                 w!("zh-CN"),
             )?;
-            f.SetTextAlignment(if k.center {
-                DWRITE_TEXT_ALIGNMENT_CENTER
-            } else {
-                DWRITE_TEXT_ALIGNMENT_LEADING
+            f.SetTextAlignment(match k.align {
+                1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+                2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                _ => DWRITE_TEXT_ALIGNMENT_LEADING,
             })?;
             f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if let Ok(sign) = self.write.CreateEllipsisTrimmingSign(&f) {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = f.SetTrimming(&trim, &sign);
+            }
             cache.push((k, f.clone()));
             Ok(f)
         }
@@ -269,27 +277,55 @@ impl Painter<'_> {
             self.rt.PopAxisAlignedClip();
         }
     }
+    pub fn measure_width(&self, s: &str, size: i32, bold: bool, mono: bool) -> i32 {
+        if s.is_empty() {
+            return 0;
+        }
+        let family = if mono { 2 } else { 1 };
+        let Ok(font) = self.f.font(Font {
+            size,
+            align: 0,
+            bold,
+            family,
+        }) else {
+            return s.chars().count() as i32 * size;
+        };
+        let utf16 = s.encode_utf16().collect::<Vec<_>>();
+        unsafe {
+            let Ok(layout) = self.f.write.CreateTextLayout(&utf16, &font, 4096., 256.) else {
+                return s.chars().count() as i32 * size;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.widthIncludingTrailingWhitespace.ceil() as i32
+            } else {
+                s.chars().count() as i32 * size
+            }
+        }
+    }
     pub fn label(&self, r: R, s: &str, size: i32, c: u32) {
-        self.text(r, s, size, c, false, false, false)
+        self.text_aligned(r, s, size, c, 0, false, false)
     }
     pub fn center(&self, r: R, s: &str, size: i32, c: u32) {
-        self.text(r, s, size, c, true, false, false)
+        self.text_aligned(r, s, size, c, 1, false, false)
+    }
+    pub fn right(&self, r: R, s: &str, size: i32, c: u32) {
+        self.text_aligned(r, s, size, c, 2, false, false)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn text(&self, r: R, s: &str, size: i32, c: u32, center: bool, bold: bool, mono: bool) {
+        self.text_aligned(r, s, size, c, u8::from(center), bold, mono)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_aligned(&self, r: R, s: &str, size: i32, c: u32, align: u8, bold: bool, mono: bool) {
         if r.w <= 0 || r.h <= 0 || s.is_empty() {
             return;
         }
-        let family = if mono {
-            2
-        } else if s.is_ascii() {
-            0
-        } else {
-            1
-        };
+        // Always use Microsoft YaHei UI for UI strings (clean unified CJK + Latin metrics) and Consolas for monospace.
+        let family = if mono { 2 } else { 1 };
         if let Ok(font) = self.f.font(Font {
             size,
-            center,
+            align,
             bold,
             family,
         }) {
@@ -365,26 +401,53 @@ impl Painter<'_> {
         if state.focus {
             self.outline(r.inset(-4), 9, t.focus, 2.)
         }
-        let mut content = r;
-        if let Some(i) = icon {
-            let ir = if label.is_empty() {
-                r
-            } else {
-                content.x += 20;
-                content.w -= 20;
-                R::new(r.x + if r.w > 100 { 10 } else { 3 }, r.y, 20, r.h)
-            };
-            self.icon(ir, i, fg);
+        match (icon, label.is_empty()) {
+            (Some(i), true) => {
+                self.icon(r, i, fg);
+            }
+            (None, false) => {
+                let avail = (r.w - 12).max(1);
+                let mut fsz = if r.w >= 88 { 13 } else { 12 };
+                while fsz > 10 && self.measure_width(label, fsz, state.primary, false) > avail {
+                    fsz -= 1;
+                }
+                self.text(
+                    R::new(r.x + 6, r.y, avail, r.h),
+                    label,
+                    fsz,
+                    fg,
+                    true,
+                    state.primary,
+                    false,
+                );
+            }
+            (Some(i), false) => {
+                let icon_w = 18;
+                let gap = 6;
+                let avail = (r.w - 12).max(1);
+                let mut fsz = if r.w >= 92 { 13 } else { 12 };
+                let mut tw = self.measure_width(label, fsz, state.primary, false);
+                while fsz > 10 && icon_w + gap + tw > avail {
+                    fsz -= 1;
+                    tw = self.measure_width(label, fsz, state.primary, false);
+                }
+                let group_w = (icon_w + gap + tw).min(avail);
+                let sx = r.x + (r.w - group_w) / 2;
+                self.icon(R::new(sx, r.y, icon_w, r.h), i, fg);
+                let tx = sx + icon_w + gap;
+                let tw_box = (r.right() - 4 - tx).max(1);
+                self.text_aligned(
+                    R::new(tx, r.y, tw_box, r.h),
+                    label,
+                    fsz,
+                    fg,
+                    0,
+                    state.primary,
+                    false,
+                );
+            }
+            (None, true) => {}
         }
-        self.text(
-            content,
-            label,
-            if r.w >= 90 { 14 } else { 12 },
-            fg,
-            true,
-            state.primary,
-            false,
-        );
     }
     pub fn image(&self, r: R, src: &RgbaFrame, cached: bool) -> io::Result<()> {
         self.image_part(

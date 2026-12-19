@@ -208,7 +208,7 @@ impl Settings {
         let portable = std::env::current_exe()?.parent() == path.parent();
         let login = (!portable).then(login_state).and_then(Result::ok);
         Ok(Self {
-            window: Window::framed(true, 920, 640)?,
+            window: Window::framed(true, 1020, 680)?,
             draft: config.clone(),
             original: config.clone(),
             revision: revision.to_vec(),
@@ -295,7 +295,7 @@ impl Settings {
             }
             2 => {
                 add(
-                    "F4 行为",
+                    "全屏快捷键行为",
                     if c.capture.repeat {
                         "复现上次选区"
                     } else {
@@ -800,46 +800,51 @@ impl Settings {
     fn layout(&self) -> (R, usize, Vec<(usize, R)>) {
         let h = self.window.hwnd;
         let client = native::client(h).scale(1. / native::scale(h));
-        let narrow = client.w < 720;
-        let x = if narrow { 16 } else { 240 };
-        let width = client.w - x - 24;
-        let form = if self.group == 4 && width >= 640 {
-            328
+        let narrow = client.w < 760;
+        let x = if narrow { 20 } else { 264 };
+        let width = (client.w - x - 24).max(280);
+        let form = if self.group == 4 && width >= 696 {
+            (width - 332).max(364)
         } else {
             width
         };
         let mut list = vec![];
         if narrow {
-            list.push((self.group, R::new(12, 12, client.w - 24, 36)));
+            list.push((self.group, R::new(16, 12, client.w - 32, 38)));
         } else {
             for i in 0..5 {
-                list.push((i, R::new(10, 64 + 44 * i as i32, 196, 40)))
+                list.push((i, R::new(12, 68 + 46 * i as i32, 216, 42)))
             }
         }
         for i in 0..3 {
             list.push((
                 5 + i,
-                R::new(client.w - 304 + i as i32 * 96, client.h - 50, 88, 36),
+                R::new(client.w - 316 + i as i32 * 100, client.h - 52, 92, 36),
             ))
         }
         let mut y = if narrow { 64 } else { 72 };
         if self.group == 4 {
-            list.push((8, R::new(x, y, 120, 34)));
-            list.push((9, R::new(x + 124, y, 120, 34)));
-            y += 48;
+            list.push((8, R::new(x, y, 132, 36)));
+            list.push((9, R::new(x + 140, y, 132, 36)));
+            y += 50;
         }
-        let count = ((client.h - y - 92) / 44).max(1) as usize;
+        let count = ((client.h - y - 96) / 46).max(1) as usize;
+        let label_col = 168;
         for i in 0..count {
             let index = i + self.scroll;
             let reset = self.group == 1
                 && index < self.draft.bindings.len()
                 && (self.advanced || index < 6);
-            let bw = if reset { form - 218 } else { form - 128 };
-            list.push((10 + index, R::new(x + 128, y, bw, 32)));
+            let bw = if reset {
+                (form - label_col - 104).max(96)
+            } else {
+                (form - label_col).max(110)
+            };
+            list.push((10 + index, R::new(x + label_col, y, bw, 36)));
             if reset {
-                list.push((10000 + index, R::new(x + form - 82, y, 82, 32)))
+                list.push((10000 + index, R::new(x + form - 94, y, 94, 36)))
             }
-            y += 44;
+            y += 46;
         }
         (client, count, list)
     }
@@ -853,12 +858,12 @@ impl Settings {
         let t = native::palette(&self.draft.ui.theme);
         let (client, count, list) = self.layout();
         let rows = self.rows();
-        let x = if client.w < 720 { 16 } else { 240 };
-        let width = client.w - x - 24;
+        let x = if client.w < 760 { 20 } else { 264 };
+        let width = (client.w - x - 24).max(280);
         let issues = binding_issues(&self.draft.bindings);
         self.window.paint(t, s, |p| {
-            if client.w >= 720 {
-                p.fill(R::new(0, 0, 216, client.h), 0, t.surface);
+            if client.w >= 760 {
+                p.fill(R::new(0, 0, 240, client.h), 0, t.surface);
                 p.text(
                     R::new(24, 10, 180, 42),
                     "SnapMatrix",
@@ -897,14 +902,14 @@ impl Settings {
                     0..=4 => {
                         state.flat = true;
                         state.selected = self.group == id;
-                        p.button(r, if client.w < 720 { GROUPS[id] } else { "" }, None, state);
-                        if client.w >= 720 {
+                        p.button(r, if client.w < 760 { GROUPS[id] } else { "" }, None, state);
+                        if client.w >= 760 {
                             let fg = if state.selected { t.accent } else { t.text };
                             if state.selected {
-                                p.fill(R::new(r.x, r.y + 10, 3, 20), 1, t.accent)
+                                p.fill(R::new(r.x, r.y + 11, 3, 20), 1, t.accent)
                             }
                             p.icon(
-                                R::new(r.x + 9, r.y, 18, r.h),
+                                R::new(r.x + 12, r.y, 18, r.h),
                                 [
                                     Icon::Settings,
                                     Icon::Select,
@@ -914,7 +919,7 @@ impl Settings {
                                 ][id],
                                 fg,
                             );
-                            p.label(R::new(r.x + 34, r.y, r.w - 36, r.h), GROUPS[id], 13, fg);
+                            p.label(R::new(r.x + 38, r.y, r.w - 44, r.h), GROUPS[id], 13, fg);
                         }
                     }
                     5..=7 => {
@@ -941,16 +946,38 @@ impl Settings {
                                 || conflicts.iter().any(|r| r.0 == i)
                                     && self.original.bindings.get(i) == self.draft.bindings.get(i));
                         p.label(
-                            R::new(x, r.y, 126, r.h),
+                            R::new(x, r.y, 156, r.h),
                             label,
                             13,
                             if conflict { t.danger } else { t.text },
                         );
                         state.selected = self.record == Some(i);
                         p.button(r, "", None, state);
+                        let val_rect = R::new(r.x + 12, r.y, (r.w - 24).max(1), r.h);
+                        let display_val = if (value.contains('\\') || value.contains('/'))
+                            && p.measure_width(value, 13, false, false) > val_rect.w
+                        {
+                            let chars: Vec<char> = value.chars().collect();
+                            let mut keep = chars.len().saturating_sub(1);
+                            let mut candidate = value.clone();
+                            while keep > 10 {
+                                keep -= 2;
+                                let head = 6.min(keep / 3);
+                                let tail = keep - head;
+                                let s1: String = chars[..head].iter().collect();
+                                let s2: String = chars[chars.len() - tail..].iter().collect();
+                                candidate = format!("{s1}…{s2}");
+                                if p.measure_width(&candidate, 13, false, false) <= val_rect.w {
+                                    break;
+                                }
+                            }
+                            candidate
+                        } else {
+                            value.clone()
+                        };
                         p.label(
-                            r.inset(6),
-                            value,
+                            val_rect,
+                            &display_val,
                             13,
                             if conflict { t.danger } else { t.text },
                         );
@@ -988,10 +1015,10 @@ impl Settings {
                 }
                 if let Err(reason) = self.draft.validate() {
                     message = Some(reason)
-                } else if width >= 640 {
-                    self.preview(p, R::new(client.w - 336, 116, 312, 360), cursor);
+                } else if width >= 696 {
+                    self.preview(p, R::new(client.w - 336, 122, 312, 368), cursor);
                 } else if self.scroll >= rows.len() {
-                    self.preview(p, R::new(x, 116, 312, 360), cursor);
+                    self.preview(p, R::new(x, 122, 312, 368), cursor);
                 }
             }
             p.label(
@@ -1062,7 +1089,7 @@ impl Settings {
         let hit = list.iter().find(|(_, r)| r.scale(s).has(at));
         let mut action = None;
         let rows = self.rows();
-        let max = if self.group == 4 && client.w < 904 {
+        let max = if self.group == 4 && client.w < 984 {
             rows.len()
         } else {
             rows.len().saturating_sub(count)
@@ -1133,7 +1160,7 @@ impl Settings {
             self.focus = id;
             self.error.clear();
             match id {
-                0..=4 if client.w < 720 => {
+                0..=4 if client.w < 760 => {
                     let n = native::menu(h, &GROUPS);
                     if n > 0 {
                         self.select(n - 1);

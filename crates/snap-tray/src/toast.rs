@@ -22,23 +22,23 @@ pub struct Card {
     focus: usize,
 }
 const ACTIONS: [R; 5] = [
-    R::new(12, 12, 240, 120),
-    R::new(12, 140, 76, 32),
-    R::new(94, 140, 76, 32),
-    R::new(176, 140, 76, 32),
-    R::new(228, 4, 28, 28),
+    R::new(12, 12, 264, 122),
+    R::new(12, 144, 84, 34),
+    R::new(102, 144, 84, 34),
+    R::new(192, 144, 84, 34),
+    R::new(252, 4, 28, 28),
 ];
 impl Card {
     pub fn new(frame: RgbaFrame, at: P, t: Palette) -> io::Result<Self> {
         let (_, work, s) = native::screen(at);
         let preview = frame
-            .downscale_to_max_edge(px(240, s) as u32)
+            .downscale_to_max_edge(px(264, s) as u32)
             .map_err(io::Error::other)?;
         let at = R::new(
             work.x + px(16, s),
-            work.bottom() - px(200, s),
-            px(264, s),
-            px(184, s),
+            work.bottom() - px(206, s),
+            px(288, s),
+            px(190, s),
         );
         let card = Self {
             window: Window::floating(w!("SnapMatrix.Card"), false)?,
@@ -57,7 +57,7 @@ impl Card {
     }
     fn paint(&self, t: Palette, alpha: u8) -> io::Result<()> {
         self.window.layer(self.at, t, self.s, true, alpha, |p| {
-            p.panel(R::new(0, 0, 264, 184), 12, true);
+            p.panel(R::new(0, 0, 288, 190), 12, true);
             p.fill(ACTIONS[0], 6, t.canvas);
             p.image(
                 ACTIONS[0].contain(self.preview.width, self.preview.height),

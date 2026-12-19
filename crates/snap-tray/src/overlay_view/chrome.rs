@@ -68,7 +68,7 @@ pub fn dock(work: R, sel: R, top: R, size: P, s: f32) -> R {
     R::new(x, b.bottom() - h, w, h).clamp_to(b)
 }
 pub fn hud_at(work: R, at: P, avoid: &[R], s: f32) -> R {
-    let (w, h, d) = (px(184, s), px(192, s), px(18, s));
+    let (w, h, d) = (px(204, s), px(200, s), px(18, s));
     let b = work.inset(px(8, s));
     for (x, y) in [
         (at.0 + d, at.1 + d),
@@ -92,42 +92,51 @@ pub struct Toolbar {
 }
 impl Toolbar {
     pub fn layout(work: R, sel: R, mode: R, s: f32, hint: bool) -> Self {
-        let avail = px(work.w, 1. / s) - 16;
+        let avail = (px(work.w, 1. / s) - 16).max(240);
         let top = if hint { 24 } else { 0 };
-        let (w, h) = if avail >= 764 {
-            (764, 48)
-        } else if avail >= 432 {
-            (432, 100)
+        let (w, h) = if avail >= 900 {
+            (900, 52)
+        } else if avail >= 500 {
+            (500, 100)
         } else {
             (avail, 152)
         };
         let mut buttons = [R::default(); 16];
-        let mut x = if h == 48 { 8 } else { (w - 328).max(4) };
-        let mut y = 8 + top;
+        let mut x = if h == 52 {
+            10
+        } else if h == 100 {
+            (w - 367 - 10).max(8)
+        } else {
+            8
+        };
+        let mut y = 9 + top;
         for (i, r) in buttons.iter_mut().enumerate() {
             let width = match i {
-                12 | 13 => 96,
-                15 => 80,
-                _ => 32,
+                12 => 116,
+                13 => 120,
+                15 => 104,
+                _ => 34,
             };
-            if h == 48 && matches!(i, 10 | 12 | 14) {
-                x += 16
+            if h == 52 && matches!(i, 10 | 12 | 14) {
+                x += 14;
             }
-            if h > 48 && i == 10 {
+            if h == 100 && i == 10 {
+                x = 10;
+                y += 46;
+            }
+            if h > 100 && x > 8 && x + width > w - 8 {
                 x = 8;
-                y += 52;
+                y += 42;
             }
-            if h > 100 && (i == 14 || x + width > w - 4) {
-                x = 6;
-                y += 44;
+            if h == 52 && i == 14 {
+                x = (w - (34 + 8 + 104) - 10).max(x);
             }
-            if h == 48 && i == 14 {
-                x = w - 120
-            }
-            *r = R::new(x, y, width, 32);
-            x += width;
+            *r = R::new(x, y, width, 34);
+            let step_gap = if i == 14 { 8 } else if i == 12 { 6 } else { 3 };
+            x += width + step_gap;
         }
-        let r = dock(work, sel, mode, (px(w, s), px((h + top).max(y + 40), s)), s);
+        let total_h = (h + top).max(y + 43);
+        let r = dock(work, sel, mode, (px(w, s), px(total_h, s)), s);
         Self {
             r,
             buttons,
@@ -171,24 +180,27 @@ impl Toolbar {
                     ..Default::default()
                 };
                 if matches!(i, 12 | 13) {
-                    let body = R::new(r.x, r.y, 72, 32);
+                    let body_w = r.w - 22;
+                    let body = R::new(r.x, r.y, body_w, r.h);
                     let badge = &targets[i - 12];
                     if badge.is_empty() {
                         p.button(body, label, None, state);
                     } else {
                         p.button(body, "", None, state);
                         let brand = if i == 12 { "Word" } else { "Excel" };
-                        p.center(R::new(r.x, r.y, 35, 32), brand, 12, t.text);
-                        let slot = R::new(r.x + 35, r.y + 5, 37, 22);
+                        p.center(R::new(r.x + 4, r.y, 44, r.h), brand, 12, t.text);
+                        let slot = R::new(r.x + 48, r.y + 6, (body_w - 52).max(24), r.h - 12);
                         p.fill(slot, 4, t.selected);
                         p.text(slot, badge, 11, t.accent, true, true, true);
                     }
-                    p.icon(R::new(r.x + 74, r.y, 18, 32), Icon::Down, t.secondary);
+                    let drop_r = R::new(r.x + body_w, r.y, 22, r.h);
+                    p.icon(drop_r, Icon::Down, t.secondary);
                 } else {
                     p.button(r, label, Some(ICONS[i]), state)
                 }
-                if i > 0 && r.x - self.buttons[i - 1].right() > 8 {
-                    p.fill(R::new(r.x - 8, r.y + 5, 1, 22), 0, t.divider);
+                if i > 0 && r.y == self.buttons[i - 1].y && r.x - self.buttons[i - 1].right() >= 12 {
+                    let div_x = (self.buttons[i - 1].right() + r.x) / 2;
+                    p.fill(R::new(div_x, r.y + 6, 1, 22), 0, t.divider);
                 }
             }
             Ok(())
@@ -209,8 +221,8 @@ pub struct Chrome {
 }
 impl Chrome {
     pub fn new(monitor: R, s: f32, edit: bool) -> io::Result<Self> {
-        let short = monitor.w < px(476, s);
-        let width = if short { 232 } else { 460 };
+        let short = monitor.w < px(520, s);
+        let width = if short { 236 } else { 500 };
         let top_r = if edit {
             R::default()
         } else {
@@ -224,16 +236,16 @@ impl Chrome {
         let modes = if short {
             [
                 R::new(8, 8, 48, 36),
-                R::new(60, 8, 48, 36),
-                R::new(112, 8, 64, 36),
-                R::new(184, 8, 40, 36),
+                R::new(62, 8, 48, 36),
+                R::new(116, 8, 64, 36),
+                R::new(188, 8, 40, 36),
             ]
         } else {
             [
-                R::new(8, 8, 128, 36),
-                R::new(140, 8, 140, 36),
-                R::new(284, 8, 124, 36),
-                R::new(412, 8, 40, 36),
+                R::new(8, 8, 142, 36),
+                R::new(156, 8, 152, 36),
+                R::new(314, 8, 132, 36),
+                R::new(452, 8, 40, 36),
             ]
         };
         Ok(Self {
@@ -260,7 +272,7 @@ impl Chrome {
         }
         let short = self.modes[0].w < 100;
         self.top.layer(self.top_r, t, self.scale, false, 255, |p| {
-            p.panel(R::new(0, 0, if short { 232 } else { 460 }, 52), 26, false);
+            p.panel(R::new(0, 0, if short { 236 } else { 500 }, 52), 26, false);
             for (i, (label, icon)) in [
                 ("区域框选", Icon::Region),
                 ("窗口/元素", Icon::Window),

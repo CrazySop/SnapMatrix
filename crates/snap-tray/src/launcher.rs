@@ -95,11 +95,13 @@ pub fn progress(config: &SnapMatrixConfig, cursor: &CursorController, excel: boo
 impl Launcher {
     pub fn new(state: &State) -> io::Result<Self> {
         let (_, work, s) = native::screen(native::cursor());
-        let width = 560.min(native::px(work.w, 1. / s) - 20);
-        let height = if state.config.ui.history { 176 } else { 116 }
-            + if width < 560 { 52 } else { 0 }
-            + if width < 400 { 40 } else { 0 }
-            + if state.conflict.is_some() { 32 } else { 0 };
+        let width = 640.min((native::px(work.w, 1. / s) - 24).max(360));
+        let narrow = width < 600;
+        let tiny = width < 420;
+        let height = if state.config.ui.history { 188 } else { 122 }
+            + if narrow { 52 } else { 0 }
+            + if tiny && state.office.active() { 42 } else { 0 }
+            + if state.conflict.is_some() { 34 } else { 0 };
         let window = Window::framed(false, width, height)?;
         Ok(Self {
             window,
@@ -119,46 +121,51 @@ impl Launcher {
     fn excel(&self, office: Office) -> bool {
         office.excel && (!office.word || self.excel)
     }
-    fn layout(&self, state: &State) -> [R; 16] {
+    fn layout_with_history(&self, state: &State) -> ([R; 16], i32) {
         let s = native::scale(self.window.hwnd);
-        let w = native::px(native::client(self.window.hwnd).w, 1. / s).max(300);
+        let w = native::px(native::client(self.window.hwnd).w, 1. / s).max(340);
         let mut a = [R::default(); 16];
-        let narrow = w < 560;
-        let tiny = w < 400;
-        let y = if narrow { 120 } else { 68 };
-        a[0] = R::new(16, 16, 124, 40);
-        let (x, top, width) = if narrow {
+        let narrow = w < 600;
+        let tiny = w < 420;
+        let y = if narrow { 122 } else { 70 };
+        a[0] = R::new(16, 16, 136, 40);
+        let (sx, top, seg_total) = if narrow {
             (16, 68, w - 32)
         } else {
-            (152, 16, 232)
+            (164, 16, (w - 164 - 180).clamp(240, 294))
         };
+        let gap = 6;
+        let seg_w = (seg_total - 2 * gap) / 3;
         for i in 0..3 {
-            a[i + 1] = R::new(x + width * i as i32 / 3, top, width / 3, 40)
+            a[i + 1] = R::new(sx + i as i32 * (seg_w + gap), top, seg_w, 40);
         }
-        a[4] = R::new(w - 164, 16, 96, 40);
+        a[4] = R::new(w - 168, 16, 104, 40);
         a[5] = R::new(w - 56, 16, 40, 40);
-        a[6] = R::new(16, y, 148, 32);
+        a[6] = R::new(16, y, 176, 34);
         if state.office.active() {
-            let (x, y) = if tiny { (16, y + 40) } else { (176, y) };
-            let bw = if w >= 540 { 116 } else { 72 };
-            a[7] = R::new(x, y, w - x - bw - 28, 32);
-            a[8] = R::new(w - bw - 16, y, bw, 32);
+            let (ox, oy) = if tiny { (16, y + 42) } else { (204, y) };
+            let bw = if w >= 560 { 112 } else { 80 };
+            a[7] = R::new(ox, oy, (w - ox - bw - 28).max(80), 34);
+            a[8] = R::new(w - bw - 16, oy, bw, 34);
         }
-        let mut y = y + 44 + if tiny { 40 } else { 0 };
+        let mut hy = y + 48 + if tiny && state.office.active() { 42 } else { 0 };
         if self.expand {
-            a[9] = R::new(16, y - 6, w - 32, 28);
-            y += 32;
+            a[9] = R::new(16, hy - 4, w - 32, 30);
+            hy += 34;
         }
         for i in self.first..state.history.0.len() {
-            let x = 16 + (i - self.first) as i32 * 90;
-            if x + 78 <= w - 12 {
-                a[10 + i] = R::new(x, y, 78, 48)
+            let x = 16 + (i - self.first) as i32 * 102;
+            if x + 92 <= w - 14 {
+                a[10 + i] = R::new(x, hy, 92, 52);
             }
         }
-        a
+        (a, hy)
+    }
+    fn layout(&self, state: &State) -> [R; 16] {
+        self.layout_with_history(state).0
     }
     pub fn paint(&self, state: &State) -> io::Result<()> {
-        let a = self.layout(state);
+        let (a, history_y) = self.layout_with_history(state);
         let t = state.theme;
         let excel = self.excel(state.office);
         self.window.paint(t, native::scale(self.window.hwnd), |p| {
@@ -223,12 +230,14 @@ impl Launcher {
                         .unwrap_or("—")
                 };
                 let hint = format!(
-                    "{} 截图    {} 贴图",
+                    "{} 截图   ·   {} 贴图",
                     key(crate::config_store::Action::Capture),
                     key(crate::config_store::Action::Pin)
                 );
-                p.center(
-                    R::new(a[5].right() - 166, a[6].y, 166, 32),
+                let hx = a[6].right() + 12;
+                let hw = (a[5].right() - hx).max(80);
+                p.right(
+                    R::new(hx, a[6].y, hw, a[6].h),
                     &hint,
                     13,
                     t.secondary,
@@ -241,13 +250,8 @@ impl Launcher {
                 }
             }
             if state.config.ui.history && state.history.0.is_empty() {
-                let width = a[5].right() - 16;
-                let r = R::new(
-                    16,
-                    native::px(native::client(self.window.hwnd).h, 1. / p.scale) - 64,
-                    width,
-                    48,
-                );
+                let width = (a[5].right() - 16).max(120);
+                let r = R::new(16, history_y, width, 52);
                 p.fill(r, 6, t.surface);
                 p.border(r, 6, t.divider);
                 p.center(r, "完成截图后，可在这里再次复制或标注", 13, t.secondary);
