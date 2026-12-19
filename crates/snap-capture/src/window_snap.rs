@@ -1,6 +1,60 @@
 //! Deterministic picking and physical-pixel capture backends.
 use crate::{RgbaFrame, ScreenRect, SnapError};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateKind {
+    Window,
+    Control,
+    Automation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapCandidate {
+    /// For a virtual element this is its external root HWND.
+    pub hwnd: isize,
+    pub rect: ScreenRect,
+    pub kind: CandidateKind,
+}
+
+/// Deepest element first. The last item always identifies the top-level window.
+pub type HitChain = Vec<SnapCandidate>;
+
+/// Visible HWND tree, with roots and siblings in front-to-back order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowNode {
+    pub hwnd: isize,
+    pub rect: ScreenRect,
+    pub children: Vec<WindowNode>,
+}
+
+pub fn hit_chain(x: i32, y: i32, windows: &[WindowNode]) -> HitChain {
+    let mut chain = Vec::new();
+    let mut siblings = windows;
+    let mut clip = None::<ScreenRect>;
+    while let Some(node) = siblings.iter().find(|w| w.rect.contains(x, y)) {
+        let rect = match clip {
+            None => node.rect,
+            Some(parent) => parent.intersection(node.rect).expect("common cursor pixel"),
+        };
+        if clip != Some(rect) {
+            chain.push(SnapCandidate {
+                hwnd: node.hwnd,
+                rect,
+                kind: if clip.is_none() {
+                    CandidateKind::Window
+                } else {
+                    CandidateKind::Control
+                },
+            });
+        }
+        // Only this front sibling can contribute descendants.
+        clip = Some(rect);
+        siblings = &node.children;
+    }
+    chain.reverse();
+    chain
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowCandidate {
     pub hwnd: u64,
@@ -26,7 +80,15 @@ pub fn hit_test_target(
     cursor_y: i32,
     candidates: &[WindowCandidate],
 ) -> Option<ScreenRect> {
-    let window = frontmost_window(cursor_x, cursor_y, candidates)?;
+    flat_hit_chain(cursor_x, cursor_y, candidates)
+        .first()
+        .map(|c| c.rect)
+}
+
+pub fn flat_hit_chain(cursor_x: i32, cursor_y: i32, candidates: &[WindowCandidate]) -> HitChain {
+    let Some(window) = frontmost_window(cursor_x, cursor_y, candidates) else {
+        return Vec::new();
+    };
     let mut controls: Vec<_> = window
         .child_controls
         .iter()
@@ -35,22 +97,35 @@ pub fn hit_test_target(
         .filter_map(|r| r.intersection(window.frame_rect))
         .collect();
     let area = |r: &ScreenRect| u64::from(r.width) * u64::from(r.height);
-    controls.sort_by_key(area);
+    controls.retain(|r| *r != window.frame_rect);
+    controls.sort_by_key(|r| (area(r), r.x, r.y, r.width));
+    controls.dedup();
     let mut depths = vec![1; controls.len()];
+    let mut parents = vec![None; controls.len()];
     for i in (0..controls.len()).rev() {
         for j in i + 1..controls.len() {
-            if controls[j] != controls[i] && controls[j].encloses(controls[i]) {
-                depths[i] = depths[i].max(1 + depths[j]);
+            if controls[j].encloses(controls[i]) && depths[i] < 1 + depths[j] {
+                depths[i] = 1 + depths[j];
+                parents[i] = Some(j);
             }
         }
     }
-    Some(
-        controls
-            .into_iter()
-            .zip(depths)
-            .min_by_key(|(r, depth)| (std::cmp::Reverse(*depth), area(r), r.x, r.y, r.width))
-            .map_or(window.frame_rect, |(r, _)| r),
-    )
+    let mut chain = Vec::new();
+    let mut next = (0..controls.len()).min_by_key(|&i| std::cmp::Reverse(depths[i]));
+    while let Some(i) = next {
+        chain.push(SnapCandidate {
+            hwnd: window.hwnd as isize,
+            rect: controls[i],
+            kind: CandidateKind::Control,
+        });
+        next = parents[i];
+    }
+    chain.push(SnapCandidate {
+        hwnd: window.hwnd as isize,
+        rect: window.frame_rect,
+        kind: CandidateKind::Window,
+    });
+    chain
 }
 
 /// A caller-supplied frozen desktop, addressable in the same virtual pixels as GDI.
@@ -90,18 +165,23 @@ impl SyntheticCaptureBackend {
 pub(crate) use win32::PhysicalPixels;
 #[cfg(windows)]
 pub use win32::{
-    capture_virtual_rect_win32, capture_window_win32, enumerate_monitors_win32,
-    enumerate_windows_and_controls_win32, get_shadowless_window_rect,
-    pick_window_or_control_at_cursor_win32,
+    active_window_target, capture_active_window, capture_virtual_rect_win32, capture_window_win32,
+    enumerate_monitors_win32, enumerate_window_tree_win32, enumerate_windows_and_controls_win32,
+    get_shadowless_window_rect, pick_window_or_control_at_cursor_win32, ActiveWindow, UiaHover,
 };
 
 #[cfg(windows)]
 mod win32 {
+    mod targets;
     use super::{frontmost_window, hit_test_target, WindowCandidate};
     use crate::frame::byte_len;
     use crate::{MonitorDescriptor, RgbaFrame, ScreenRect, SnapError};
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
+    pub use targets::{
+        active_window_target, capture_active_window, enumerate_window_tree_win32, ActiveWindow,
+        UiaHover,
+    };
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -252,12 +332,7 @@ mod win32 {
         1
     }
 
-    /// Snapshot desktop Z-order. A window may disappear between enumeration and
-    /// inspection, so skip stale handles without losing the rest of the snapshot.
-    pub fn enumerate_windows_and_controls_win32(
-        exclude_hwnd: Option<u64>,
-    ) -> Result<Vec<WindowCandidate>, SnapError> {
-        let _pixels = PhysicalPixels::enter()?;
+    fn top_windows() -> Result<Vec<HWND>, SnapError> {
         let mut handles: Vec<HWND> = Vec::new();
         let data = std::ptr::from_mut(&mut handles) as LPARAM;
         // An empty desktop can return FALSE without setting a last error.
@@ -265,6 +340,16 @@ mod win32 {
         if unsafe { EnumWindows(Some(collect_window), data) == 0 && GetLastError() != 0 } {
             return Err(failed("EnumWindows"));
         }
+        Ok(handles)
+    }
+
+    /// Snapshot desktop Z-order. A window may disappear between enumeration and
+    /// inspection, so skip stale handles without losing the rest of the snapshot.
+    pub fn enumerate_windows_and_controls_win32(
+        exclude_hwnd: Option<u64>,
+    ) -> Result<Vec<WindowCandidate>, SnapError> {
+        let _pixels = PhysicalPixels::enter()?;
+        let handles = top_windows()?;
         let mut candidates = Vec::new();
         let mut children: Vec<HWND> = Vec::new();
         for (z_order, hwnd) in handles.into_iter().enumerate() {
@@ -367,26 +452,10 @@ mod win32 {
         capture_dib(rect, rect, None)
     }
 
-    /// Windows can report success for an empty GPU surface. Fall back to the
-    /// visible desktop if printing fails or the *cropped* result contains no RGB.
+    /// Existing callers can also print their own HWND. Use active_window_target
+    /// for the external-only F2 path.
     pub fn capture_window_win32(hwnd: u64) -> Result<RgbaFrame, SnapError> {
-        let _pixels = PhysicalPixels::enter()?;
-        let shadowless = get_shadowless_window_rect(hwnd)?;
-        let handle = hwnd as HWND;
-        if let Ok(outer) = window_rect(handle) {
-            if outer.encloses(shadowless) {
-                if let Ok(frame) = capture_dib(outer, shadowless, Some(handle)) {
-                    return Ok(frame);
-                }
-            }
-        }
-        let mut frame = capture_virtual_rect_win32(shadowless)?;
-        // The screen DC's reserved byte can contain partial alpha. A window
-        // screenshot is opaque regardless of which capture path succeeded.
-        for pixel in frame.pixels.chunks_exact_mut(4) {
-            pixel[3] = 255;
-        }
-        Ok(frame)
+        ActiveWindow::inspect(hwnd)?.capture()
     }
 
     fn capture_dib(
@@ -504,14 +573,16 @@ mod win32 {
         let y = crop.y.abs_diff(outer.y) as usize;
         let mut pixels = Vec::with_capacity(byte_len(crop.width, crop.height)?);
         let mut rgb = 0;
+        let mut white = 255;
         for row in y..y + crop.height as usize {
             let start = (row * outer.width as usize + x) * 4;
             for p in bgra[start..start + crop.width as usize * 4].chunks_exact(4) {
                 rgb |= p[0] | p[1] | p[2];
+                white &= p[0] & p[1] & p[2];
                 pixels.extend_from_slice(&[p[2], p[1], p[0], 255]);
             }
         }
-        if rgb == 0 {
+        if rgb == 0 || white == 255 {
             return Err(SnapError::CaptureFailed("blank PrintWindow frame".into()));
         }
         Ok(pixels)
@@ -519,10 +590,56 @@ mod win32 {
 
     fn from_bgra(bgra: &[u8]) -> Vec<u8> {
         let mut pixels = Vec::with_capacity(bgra.len());
-        for p in bgra.chunks_exact(4) {
+        // Fuse channel conversion with the sole DIB-to-owned-buffer copy.
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: the CPU feature was checked, and the complete source
+            // length was reserved before accessing spare capacity.
+            unsafe { copy_bgra_blocks(bgra, &mut pixels) };
+        }
+        for p in bgra[pixels.len()..].chunks_exact(4) {
             pixels.extend_from_slice(&[p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]);
         }
         pixels
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn copy_bgra_blocks(src: &[u8], dest: &mut Vec<u8>) {
+        use std::arch::x86_64::{
+            _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32,
+            _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128,
+        };
+        let order = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        let alpha = _mm_set1_epi32(0xff00_0000u32 as i32);
+        debug_assert!(dest.is_empty() && dest.capacity() >= src.len());
+        let len = src.len() / 16 * 16;
+        // Each load and store covers one complete 16-byte block. No padding
+        // is read, and the scalar tail is appended after the initialized prefix.
+        unsafe {
+            for i in (0..len).step_by(16) {
+                let v = _mm_loadu_si128(src.as_ptr().add(i).cast());
+                let repair = _mm_and_si128(_mm_cmpeq_epi8(v, _mm_setzero_si128()), alpha);
+                let rgba = _mm_or_si128(_mm_shuffle_epi8(v, order), repair);
+                _mm_storeu_si128(dest.as_mut_ptr().add(i).cast(), rgba);
+            }
+            dest.set_len(len);
+        }
+    }
+
+    #[test]
+    fn desktop_conversion_covers_vector_blocks_and_the_partial_tail() {
+        let input: Vec<_> = (0u8..=254).flat_map(|i| [i, 0, 255 - i, i % 7]).collect();
+        let expected: Vec<_> = (0u8..=254)
+            .flat_map(|i| [255 - i, 0, i, if i % 7 == 0 { 255 } else { i % 7 }])
+            .collect();
+        assert_eq!(from_bgra(&input), expected);
+    }
+
+    #[test]
+    fn blank_white_print_is_also_unusable() {
+        let r = ScreenRect::new(-5, -5, 2, 3);
+        assert!(printed_pixels(&[255; 24], r, r).is_err());
     }
 
     #[test]
@@ -580,6 +697,27 @@ mod tests {
             is_cloaked: false,
             z_order,
         }
+    }
+
+    #[test]
+    fn hierarchy_clips_deduplicates_and_stops_at_front_siblings() {
+        let leaf = |hwnd, rect| WindowNode {
+            hwnd,
+            rect,
+            children: Vec::new(),
+        };
+        let desktop = ScreenRect::new(-40, -40, 100, 100);
+        let mut root = leaf(1, desktop);
+        let mut panel = leaf(2, ScreenRect::new(-20, -20, 60, 60));
+        let mut child = leaf(3, ScreenRect::new(-30, -30, 50, 50));
+        child.children.push(leaf(4, desktop));
+        panel.children.push(child);
+        root.children.push(panel);
+        root.children.push(leaf(5, ScreenRect::new(0, 0, 1, 1)));
+        let chain = hit_chain(0, 0, &[root, leaf(6, ScreenRect::new(0, 0, 1, 1))]);
+        assert_eq!(chain.iter().map(|c| c.hwnd).collect::<Vec<_>>(), [3, 2, 1]);
+        assert_eq!(chain[0].rect, ScreenRect::new(-20, -20, 40, 40));
+        assert_eq!(chain[2].kind, CandidateKind::Window);
     }
 
     #[test]

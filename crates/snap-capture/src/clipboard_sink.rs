@@ -2,6 +2,9 @@
 use crate::{RgbaFrame, SnapError};
 use std::path::PathBuf;
 
+mod input;
+pub use input::{decode_dib_image, decode_png_image};
+
 fn pixels_per_meter(dpi: u32) -> u32 {
     // 1 inch = 0.0254 meters. Round to the nearest whole pixel per meter.
     ((u64::from(dpi) * 10_000 + 127) / 254).min(i32::MAX as u64) as u32
@@ -133,7 +136,7 @@ pub fn build_cf_hdrop_bytes(files: &[PathBuf]) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-pub use win32::write_clipboard_multi_format;
+pub use win32::{read_clipboard_image, write_clipboard_multi_format};
 
 #[cfg(windows)]
 mod win32 {
@@ -145,12 +148,13 @@ mod win32 {
     use windows_sys::core::w;
     use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, SetLastError, HGLOBAL, HWND};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
-    use windows_sys::Win32::System::Ole::{CF_DIBV5, CF_HDROP};
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, HWND_MESSAGE,
     };
@@ -233,20 +237,149 @@ mod win32 {
         }
 
         fn publish(&self, payloads: Vec<(u32, Payload)>) -> Result<(), SnapError> {
-            for delay in [0, 5, 10, 20, 40] {
-                if delay > 0 {
-                    std::thread::sleep(Duration::from_millis(delay));
-                }
-                if unsafe { OpenClipboard(self.0) } != 0 {
-                    let result = publish_open(payloads);
-                    if unsafe { CloseClipboard() } == 0 && result.is_ok() {
-                        return Err(failed("CloseClipboard"));
-                    }
-                    return result;
-                }
-            }
-            Err(SnapError::ClipboardBusy)
+            with_clipboard(self.0, || publish_open(payloads))
         }
+    }
+
+    fn with_clipboard<T>(
+        owner: HWND,
+        f: impl FnOnce() -> Result<T, SnapError>,
+    ) -> Result<T, SnapError> {
+        for delay in [0, 5, 10, 20, 40] {
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            if unsafe { OpenClipboard(owner) } != 0 {
+                let result = f();
+                if unsafe { CloseClipboard() } == 0 && result.is_ok() {
+                    return Err(failed("CloseClipboard"));
+                }
+                return result;
+            }
+        }
+        Err(SnapError::ClipboardBusy)
+    }
+
+    fn copy_image_bytes(data: HGLOBAL) -> Result<Vec<u8>, SnapError> {
+        if data.is_null() {
+            return Err(failed("GetClipboardData"));
+        }
+        // The clipboard owns the HGLOBAL. Keep only a bounded copy after unlocking.
+        let len = unsafe { GlobalSize(data) };
+        if !(1..=super::input::MAX_BYTES).contains(&len) {
+            return Err(SnapError::IoError("invalid clipboard image size".into()));
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|e| SnapError::IoError(e.to_string()))?;
+        unsafe {
+            let ptr = GlobalLock(data);
+            if ptr.is_null() {
+                return Err(failed("GlobalLock"));
+            }
+            bytes.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>(), len));
+            GlobalUnlock(data);
+        }
+        Ok(bytes)
+    }
+
+    /// Poll only on explicit paste. Decode outside the lock, trying lower-priority
+    /// image representations if a producer published a broken one.
+    pub fn read_clipboard_image() -> Result<Option<RgbaFrame>, SnapError> {
+        let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        if png == 0 {
+            return Err(failed("RegisterClipboardFormatW"));
+        }
+        let mut sequence = None;
+        read_formats(png, |format| {
+            with_clipboard(null_mut(), || {
+                // Decoding deliberately releases the clipboard lock. Do not
+                // fall through to a different paste if its contents changed.
+                let current = unsafe { GetClipboardSequenceNumber() };
+                if sequence.is_some_and(|previous| previous != current) {
+                    return Err(SnapError::ClipboardBusy);
+                }
+                sequence = Some(current);
+                if unsafe { IsClipboardFormatAvailable(format) } == 0 {
+                    return Ok(None);
+                }
+                let handle = unsafe { GetClipboardData(format) };
+                // A delayed-render owner can populate the requested format.
+                sequence = Some(unsafe { GetClipboardSequenceNumber() });
+                copy_image_bytes(handle).map(Some)
+            })
+        })
+    }
+
+    fn read_formats(
+        png: u32,
+        mut read: impl FnMut(u32) -> Result<Option<Vec<u8>>, SnapError>,
+    ) -> Result<Option<RgbaFrame>, SnapError> {
+        let mut error = None;
+        for format in [png, u32::from(CF_DIBV5), u32::from(CF_DIB)] {
+            let decoded = match read(format) {
+                Ok(None) => continue,
+                Err(SnapError::ClipboardBusy) => return Err(SnapError::ClipboardBusy),
+                Err(e) => Err(e),
+                Ok(Some(bytes)) if format == png => super::decode_png_image(&bytes),
+                Ok(Some(bytes))
+                    if format == u32::from(CF_DIBV5)
+                        && !bytes.starts_with(&124u32.to_le_bytes()) =>
+                {
+                    Err(SnapError::IoError("invalid BITMAPV5HEADER".into()))
+                }
+                Ok(Some(bytes)) => super::decode_dib_image(&bytes),
+            };
+            match decoded {
+                Ok(frame) => return Ok(Some(frame)),
+                Err(e) => error = Some(e),
+            }
+        }
+        error.map_or(Ok(None), Err)
+    }
+
+    #[test]
+    fn paste_probes_only_images_and_stops_at_the_first_decodable_format() {
+        let frame = RgbaFrame::new(1, 1, 96, 96, vec![5, 4, 3, 2]).unwrap();
+        let mut visited = Vec::new();
+        let png = 0xc123;
+        let decoded = read_formats(png, |format| {
+            visited.push(format);
+            Ok(Some(if format == png {
+                vec![9]
+            } else {
+                build_dibv5_bytes(&frame)
+            }))
+        })
+        .unwrap();
+        assert_eq!(visited, [png, u32::from(CF_DIBV5)]);
+        assert_eq!(decoded, Some(frame.clone()));
+        visited.clear();
+        assert_eq!(
+            read_formats(png, |f| {
+                visited.push(f);
+                Ok(None)
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(visited, [png, u32::from(CF_DIBV5), u32::from(CF_DIB)]);
+        assert_eq!(
+            read_formats(png, |_| Err(SnapError::ClipboardBusy)),
+            Err(SnapError::ClipboardBusy)
+        );
+        assert!(read_formats(png, |_| Ok(Some(vec![0]))).is_err());
+        let bytes = encode_png_bytes(&frame).unwrap();
+        let data = Payload::new(&bytes).unwrap();
+        assert_eq!(
+            read_formats(png, |f| {
+                assert_eq!(f, png);
+                copy_image_bytes(data.0).map(Some)
+            })
+            .unwrap(),
+            Some(frame)
+        );
     }
 
     fn publish_open(payloads: Vec<(u32, Payload)>) -> Result<(), SnapError> {

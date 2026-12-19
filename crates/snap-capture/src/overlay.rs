@@ -6,8 +6,17 @@ use crate::{
     ScreenRect, SnapError, WindowCandidate,
 };
 
+mod geometry;
 mod preview;
+mod selection;
+#[cfg(test)]
+mod selection_tests;
+pub use geometry::{hit_test_handle, ResizeHandle};
 pub use preview::MagnifierHud;
+pub use selection::{
+    SelectionAction, SelectionKey, SelectionMode, SelectionSession, SelectionState,
+    SelectionTarget, TargetKind,
+};
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
