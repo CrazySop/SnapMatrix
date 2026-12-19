@@ -7,3 +7,4 @@
 /.agent_task.md
 Cargo.lock
 *.pdb
+/dist/
