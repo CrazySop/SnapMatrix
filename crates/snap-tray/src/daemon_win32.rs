@@ -577,9 +577,7 @@ mod native {
         let mut config = lock()?.config.clone();
         let mut tray = Tray::new()?;
         if unsafe { Shell_NotifyIconW(NIM_ADD, &tray.icon) } == 0 {
-            return Err(io::Error::other(
-                "Shell_NotifyIconW could not add the tray icon",
-            ));
+            eprintln!("snapmatrix: taskbar tray area unavailable; hotkeys and pill remain active until TaskbarCreated");
         }
         let mut host = StudioHostManager::new(&config);
         let mut studio_url: Option<String> = None;
